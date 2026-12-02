@@ -2,8 +2,9 @@
 Route B process inputs from Wenzel et al. (2026), converted to the units of the cost chain.
 
 Route B is PEM electrolysis, direct CO2 hydrogenation to methanol, and solid sorbent direct air
-capture (DAC) with an air-source heat pump for the desorption heat. All values are for 2050. Costs
-are January 2024 EUR (HICP adjusted) in the paper.
+capture (DAC) with an air-source heat pump for the desorption heat. An air cooling system removes the
+waste heat of electrolysis and synthesis. All values are for 2050. Costs are January 2024 EUR (HICP
+adjusted) in the paper.
 
 ``PAPER_VALUES`` holds every value as the paper or its data states it, with its source.
 ``chain_inputs()`` converts them to the units of the chain:
@@ -13,13 +14,13 @@ are January 2024 EUR (HICP adjusted) in the paper.
 - Methanol synthesis from per-mass and molar units to per-kWh_MeOH units. CAPEX per (t_MeOH/a)
   becomes CAPEX per kW_MeOH of nameplate capacity, which runs 8760 h/a.
 
-Version 1 uses one value for the weather-dependent DAC inputs: the medians over the 20,265 regions
-of the paper's figshare data. The DAC relative productivity is set to 1.
+Version 1 uses one value for the weather-dependent inputs (DAC, heat pump, air cooling): the medians over
+the 20,265 regions of the paper's figshare data. The DAC relative productivity is set to 1.
 """
 
 from dataclasses import dataclass
 
-from lcom.chain import DacParams, ElectrolysisParams, HeatPumpParams, MethanolParams
+from lcom.chain import AirCoolingParams, DacParams, ElectrolysisParams, HeatPumpParams, MethanolParams
 from lcom.constants import (
     HOURS_IN_YEAR,
     KWH_PER_KG_H2_LHV,
@@ -39,7 +40,7 @@ ECB_SERIES = "EXR.A.USD.EUR.SP00.A"
 ECB_ACCESSED = "2026-10-28"
 ECB_SOURCE = f"ECB data portal, series {ECB_SERIES}, 2024 annual average, accessed {ECB_ACCESSED}"
 
-STAGES = ("electrolysis", "methanol", "dac", "heat_pump")
+STAGES = ("electrolysis", "methanol", "dac", "heat_pump", "air_cooling")
 
 # How a value was obtained.
 STATUS_TABLE = "paper-table"  # Supplementary Table 2
@@ -51,6 +52,7 @@ STATUS_CHOICE = "model-choice"  # set by this chain, not by the paper
 FLAG_EUR_ANNUAL_RATE = "eur-usd-annual-rate"
 FLAG_DAC_WEATHER_FIXED = "dac-weather-fixed"
 FLAG_DAC_PRODUCTIVITY_FIXED = "dac-productivity-fixed"
+FLAG_COOLING_WEATHER_FIXED = "air-cooling-weather-fixed"
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,9 @@ PAPER_VALUES: tuple[PaperValue, ...] = (
     PaperValue("electrolysis", "fom_share", 0.02, "1/a", f"{_TABLE2}, ref. 42 (IRENA 2018)", STATUS_TABLE),
     PaperValue("electrolysis", "efficiency", 0.70, "kWh_H2/kWh_el", f"{_TABLE2}, ref. 41 (IEA 2019)", STATUS_TABLE),
     PaperValue("electrolysis", "lifetime", 20, "a", f"{_TABLE2}, ref. 42 (IRENA 2018)", STATUS_TABLE),
+    PaperValue(
+        "electrolysis", "cooling_demand", 145.0, "kWh_th/MWh_el", f"{_METHODS} (PEM, energy balance, Eq. 2)", STATUS_TEXT
+    ),
     # CO2 hydrogenation (methanol synthesis)
     PaperValue(
         "methanol",
@@ -115,6 +120,7 @@ PAPER_VALUES: tuple[PaperValue, ...] = (
     PaperValue("methanol", "h2_demand", 3.2, "mol_H2/mol_MeOH", _METHODS, STATUS_TEXT),
     PaperValue("methanol", "co2_demand", 1.06, "mol_CO2/mol_MeOH", _METHODS, STATUS_TEXT),
     PaperValue("methanol", "elec_demand", 0.72, "kWh_el/kg_MeOH", _METHODS, STATUS_TEXT),
+    PaperValue("methanol", "cooling_demand", 1.47, "kWh_th/kg_MeOH", _METHODS, STATUS_TEXT),
     # Direct air capture
     PaperValue("dac", "capex", 316.0, "EUR/(tCO2/a)", f"{_TABLE2}, ref. 2 (Wenzel et al. 2025)", STATUS_TABLE, _EUR),
     PaperValue("dac", "fom_share", 0.04, "1/a", f"{_TABLE2}, ref. 2 (Wenzel et al. 2025)", STATUS_TABLE),
@@ -162,6 +168,36 @@ PAPER_VALUES: tuple[PaperValue, ...] = (
         STATUS_FIGSHARE,
         (FLAG_DAC_WEATHER_FIXED,),
     ),
+    # Air cooling of the waste heat of electrolysis and synthesis (assumed at 40 C, paper Methods)
+    PaperValue(
+        "air_cooling",
+        "capex",
+        200.0,
+        "EUR/kW_th",
+        f"{_TABLE2}; Suppl. Methods, Air Cooling Model (300 MW_th, design air temperature 20 C)",
+        STATUS_TABLE,
+        (*_EUR, FLAG_COOLING_WEATHER_FIXED),
+    ),
+    PaperValue("air_cooling", "fom_share", 0.02, "1/a", f"{_TABLE2}, ref. 45", STATUS_TABLE),
+    PaperValue("air_cooling", "lifetime", 25, "a", f"{_TABLE2}, ref. 45", STATUS_TABLE),
+    PaperValue(
+        "air_cooling",
+        "elec_demand",
+        0.042254,
+        "kWh_el/kWh_th",
+        f"{FIGSHARE}, conversionFactor.airCooling40.electricity (fans and pump, waste heat at 40 C)",
+        STATUS_FIGSHARE,
+        (FLAG_COOLING_WEATHER_FIXED,),
+    ),
+    PaperValue(
+        "air_cooling",
+        "availability",
+        0.98408,
+        "-",
+        f"{FIGSHARE}, operationRateMax.airCooling40 (maximum operation relative to the installed capacity)",
+        STATUS_FIGSHARE,
+        (FLAG_COOLING_WEATHER_FIXED,),
+    ),
 )
 
 
@@ -203,16 +239,27 @@ def chain_inputs() -> dict[tuple[str, str], ChainInput]:
 
     # Electrolysis: per kW_el.
     efficiency = paper_value("electrolysis", "efficiency")
+    electrolysis_cooling = paper_value("electrolysis", "cooling_demand")
     inputs += [
         *_capex_and_fom("electrolysis", _usd(paper_value("electrolysis", "capex")), "USD/kW_el", rate),
         ChainInput("electrolysis", "efficiency", efficiency.value, "kWh_H2/kWh_el", "as stated", (efficiency,)),
+        ChainInput(
+            "electrolysis",
+            "cooling_demand",
+            electrolysis_cooling.value / KWH_PER_MWH,
+            "kWh_th/kWh_el",
+            "kWh/MWh -> kWh/kWh",
+            (electrolysis_cooling,),
+        ),
         _lifetime("electrolysis"),
     ]
 
     # Methanol synthesis: per kW_MeOH (LHV). One kW_MeOH of nameplate capacity makes 8760 kWh/a.
     tonnes_per_year_per_kw = HOURS_IN_YEAR / (KWH_PER_KG_METHANOL_LHV * KWH_PER_MWH)
     capex_per_kw = _usd(paper_value("methanol", "capex")) * tonnes_per_year_per_kw
-    h2, co2, elec = (paper_value("methanol", name) for name in ("h2_demand", "co2_demand", "elec_demand"))
+    h2, co2, elec, cooling = (
+        paper_value("methanol", name) for name in ("h2_demand", "co2_demand", "elec_demand", "cooling_demand")
+    )
     h2_kwh_per_kg_methanol = h2.value * MOLAR_MASS_H2 / MOLAR_MASS_METHANOL * KWH_PER_KG_H2_LHV
     inputs += [
         *_capex_and_fom(
@@ -242,6 +289,14 @@ def chain_inputs() -> dict[tuple[str, str], ChainInput]:
             "CO2 mol/mol * M_CO2/M_MeOH / methanol LHV",
             (co2,),
         ),
+        ChainInput(
+            "methanol",
+            "cooling_demand",
+            cooling.value / KWH_PER_KG_METHANOL_LHV,
+            "kWh_th/kWh_MeOH",
+            "kWh/kg_MeOH / methanol LHV",
+            (cooling,),
+        ),
         _lifetime("methanol"),
     ]
 
@@ -267,6 +322,15 @@ def chain_inputs() -> dict[tuple[str, str], ChainInput]:
         _lifetime("heat_pump"),
     ]
 
+    # Air cooling: per kW_th of cooling capacity.
+    cooling_elec, availability = (paper_value("air_cooling", name) for name in ("elec_demand", "availability"))
+    inputs += [
+        *_capex_and_fom("air_cooling", _usd(paper_value("air_cooling", "capex")), "USD/kW_th", rate),
+        ChainInput("air_cooling", "elec_demand", cooling_elec.value, "kWh_el/kWh_th", "as stated", (cooling_elec,)),
+        ChainInput("air_cooling", "availability", availability.value, "-", "as stated", (availability,)),
+        _lifetime("air_cooling"),
+    ]
+
     return {(i.stage, i.parameter): i for i in inputs}
 
 
@@ -276,6 +340,7 @@ class RouteBParams:
     heat_pump: HeatPumpParams
     dac: DacParams
     methanol: MethanolParams
+    air_cooling: AirCoolingParams
 
 
 def route_b_params() -> RouteBParams:
@@ -293,4 +358,5 @@ def route_b_params() -> RouteBParams:
         heat_pump=HeatPumpParams(**(values("heat_pump") | {"lifetime": lifetime("heat_pump")})),
         dac=DacParams(**(values("dac") | {"lifetime": lifetime("dac")})),
         methanol=MethanolParams(**(values("methanol") | {"lifetime": lifetime("methanol")})),
+        air_cooling=AirCoolingParams(**(values("air_cooling") | {"lifetime": lifetime("air_cooling")})),
     )

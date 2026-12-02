@@ -6,7 +6,7 @@ import pytest
 import xarray as xr
 from boa.inputs.costs import COST_CACHE_VERSION
 
-from lcom.chain import co2_cost, lcoh, lcom
+from lcom.chain import air_cooling_cost, co2_cost, lcoh, lcom
 from lcom.cli import main
 from lcom.electricity import SolutionFileError
 from lcom.flags import COST_WORKBOOK_FLAGS
@@ -164,7 +164,8 @@ def _expected_lcom(lcoe: float, w: float, cf: float = COVERAGE) -> float:
     p = route_b_params()
     e = lcoe * SERVED / cf
     hydrogen = lcoh(e, w, cf, p.electrolysis)
-    return lcom(e, w, cf, hydrogen, co2_cost(e, w, cf, p.dac, p.heat_pump), p.methanol).total
+    cooling = air_cooling_cost(e, w, cf, p.electrolysis, p.methanol, p.air_cooling)
+    return lcom(e, w, cf, hydrogen, co2_cost(e, w, cf, p.dac, p.heat_pump), p.methanol, cooling).total
 
 
 def _at(ds, name, lat, lon) -> float:
@@ -189,6 +190,7 @@ def test_run_writes_result_register_and_provenance(lcoe_path, tmp_path):
             "capex.china.provinces",
             "wacc.country",
             "dac-weather-fixed",
+            "air-cooling-weather-fixed",
             "heat-integration-not-modelled",
             "firm-power-design",
             "operation.full-load-only",
@@ -208,7 +210,7 @@ def test_each_pixel_uses_its_lcoe_and_wacc(lcoe_path, tmp_path):
         assert _at(out, "wacc", 0, 1) == pytest.approx(0.055)
         assert _at(out, "lcom_usd_per_mwh", 0, 1) == pytest.approx(_expected_lcom(60.0, 0.055), rel=1e-6)
         assert _at(out, "lcom_usd_per_mwh", 0, 2) == pytest.approx(_expected_lcom(90.0, 0.073), rel=1e-6)
-        parts = sum(out[f"lcom_{p}_usd_per_mwh"] for p in ("hydrogen", "electricity", "co2", "capital", "fom"))
+        parts = sum(out[f"lcom_{p}_usd_per_mwh"] for p in ("hydrogen", "electricity", "co2", "capital", "fom", "cooling"))
         np.testing.assert_allclose(out["lcom_usd_per_mwh"].values, parts.values, rtol=1e-5)
 
 
@@ -288,12 +290,14 @@ def test_cost_items_add_up_and_electricity_splits_like_the_lcoe(lcoe_path, tmp_p
     result = run(lcoe_path, tmp_path / "out")
 
     with xr.open_dataset(result.netcdf) as out:
-        items = ("electrolyser", "dac", "heat_pump", "synthesis") + tuple(
-            f"electricity_{stage}" for stage in ("electrolysis", "dac", "synthesis")
+        stages = ("electrolysis", "dac", "synthesis", "cooling")
+        items = ("electrolyser", "dac", "heat_pump", "synthesis", "air_cooling") + tuple(
+            f"electricity_{stage}" for stage in stages
         )
         total = sum(out[f"lcom_item_{item}_usd_per_t"] for item in items)
         np.testing.assert_allclose(total.values, out["lcom_usd_per_t"].values, rtol=1e-5)
-        electricity = sum(out[f"lcom_item_electricity_{stage}_usd_per_t"] for stage in ("electrolysis", "dac", "synthesis"))
+        assert (out["lcom_item_air_cooling_usd_per_t"].fillna(1.0) > 0).all()
+        electricity = sum(out[f"lcom_item_electricity_{stage}_usd_per_t"] for stage in stages)
         for tech, share in SHARES.items():
             np.testing.assert_allclose(out[f"lcoe_{tech}"].values, share * out["lcoe"].values, rtol=1e-5)
             np.testing.assert_allclose(
@@ -415,7 +419,7 @@ def test_register_has_a_source_for_every_row(lcoe_path, tmp_path):
     register = pd.read_csv(result.register)
     assert list(register.columns) == REGISTER_COLUMNS
     assert register["source"].notna().all() and (register["source"].str.strip() != "").all()
-    assert {"electrolysis", "methanol", "dac", "heat_pump", "currency", "boa"} == set(register["stage"])
+    assert {"electrolysis", "methanol", "dac", "heat_pump", "air_cooling", "currency", "boa"} == set(register["stage"])
 
 
 def test_cli_returns_zero_on_success_and_one_on_a_refused_file(run_dir, lcoe_path, tmp_path):

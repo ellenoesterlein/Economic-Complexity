@@ -41,7 +41,7 @@ from boa.inputs.costs import process_global_baseload_simulation_costs
 from boa.model.single_point_run import costs_for_key
 
 from lcom import register
-from lcom.chain import co2_cost, cost_items, lcoh, lcom
+from lcom.chain import air_cooling_cost, co2_cost, cost_items, lcoh, lcom
 from lcom.constants import KWH_PER_KG_METHANOL_LHV
 from lcom.electricity import (
     FULL_LOAD,
@@ -81,7 +81,12 @@ STATUS_OK = 1
 COST_WORKBOOK_NAME = "boa_cost_data.xlsx"
 REQUIRED_VARIABLES = ("lcoe", "cost_key_id", "status")
 REQUIRED_ATTRS = ("cost_key_legend", "coverage_fraction", "cost_set")
-ROUTE = "B: PEM electrolysis, direct CO2 hydrogenation, solid sorbent DAC with air-source heat pump"
+# Stages whose electricity is a cost item (lcom_item_electricity_<stage>_usd_per_t).
+ELECTRICITY_STAGES = ("electrolysis", "dac", "synthesis", "cooling")
+ROUTE = (
+    "B: PEM electrolysis, direct CO2 hydrogenation, solid sorbent DAC with air-source heat pump, "
+    "air cooling of the waste heat"
+)
 
 # Attributes carried from the LCOE file; all describe the LCOE run, not this one.
 CARRIED_ATTRS = (
@@ -125,6 +130,8 @@ OUTPUT_VARIABLES: dict[str, tuple[str, str]] = {
     "lcom_co2_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: CO2 feed"),
     "lcom_capital_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: synthesis-plant capital charge"),
     "lcom_fom_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: synthesis-plant fixed O&M"),
+    "lcom_cooling_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: air cooling of electrolysis and synthesis waste heat"),
+    "lcom_cooling_electricity_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: air cooling electricity (fans and pump)"),
     "coverage": ("fraction", "BOA: share of the hours with the whole load met"),
     "served_fraction": ("fraction", "BOA: share of the baseload energy delivered"),
     "load_factor": ("fraction", "Share of the hours every plant runs at full load"),
@@ -134,13 +141,15 @@ OUTPUT_VARIABLES: dict[str, tuple[str, str]] = {
     "lcom_item_dac_usd_per_t": ("USD/t_MeOH", "LCOM item: DAC plant capital charge and fixed O&M"),
     "lcom_item_heat_pump_usd_per_t": ("USD/t_MeOH", "LCOM item: heat pump capital charge and fixed O&M"),
     "lcom_item_synthesis_usd_per_t": ("USD/t_MeOH", "LCOM item: synthesis plant capital charge and fixed O&M"),
+    "lcom_item_air_cooling_usd_per_t": ("USD/t_MeOH", "LCOM item: air cooling capital charge and fixed O&M"),
     "lcom_item_electricity_electrolysis_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the electrolyser"),
     "lcom_item_electricity_dac_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of DAC and heat pump"),
     "lcom_item_electricity_synthesis_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the synthesis plant"),
+    "lcom_item_electricity_cooling_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the air cooling"),
     **{
         f"lcom_item_electricity_{tech}_usd_per_t": (
             "USD/t_MeOH",
-            f"LCOM electricity of all stages, {tech} part (a second split of the three electricity items)",
+            f"LCOM electricity of all stages, {tech} part (a second split of the four electricity items)",
         )
         for tech in TECHS
     },
@@ -211,12 +220,13 @@ def price(
     w = np.where(valid, wacc, 0.05)
     hydrogen = lcoh(e, w, load_factor, params.electrolysis)
     co2 = co2_cost(e, w, load_factor, params.dac, params.heat_pump)
-    methanol = lcom(e, w, load_factor, hydrogen, co2, params.methanol)
+    cooling = air_cooling_cost(e, w, load_factor, params.electrolysis, params.methanol, params.air_cooling)
+    methanol = lcom(e, w, load_factor, hydrogen, co2, params.methanol, cooling)
     items = {
         name: value * KWH_PER_KG_METHANOL_LHV
-        for name, value in cost_items(hydrogen, co2, methanol, params.methanol).items()
+        for name, value in cost_items(hydrogen, co2, methanol, params.methanol, cooling).items()
     }
-    electricity = sum(items[f"electricity_{stage}"] for stage in ("electrolysis", "dac", "synthesis"))
+    electricity = sum(items[f"electricity_{stage}"] for stage in ELECTRICITY_STAGES)
     if lcoe_parts is not None:
         safe_lcoe = np.where(valid, lcoe, 1.0)
         for tech in TECHS:
@@ -243,6 +253,8 @@ def price(
         "lcom_co2_usd_per_mwh": methanol.co2,
         "lcom_capital_usd_per_mwh": methanol.capital,
         "lcom_fom_usd_per_mwh": methanol.fom,
+        "lcom_cooling_usd_per_mwh": methanol.cooling,
+        "lcom_cooling_electricity_usd_per_mwh": cooling.electricity,
     }
     return {name: np.where(valid, layer, np.nan).astype(np.float32) for name, layer in layers.items()}
 

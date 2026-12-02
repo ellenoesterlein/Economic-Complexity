@@ -9,13 +9,13 @@ to ``DIR/<result stem>/figures`` and ``/tables``). The maps use the Equal Earth 
   breaks to compare runs.
 - ``map_lcom_continuous.png``: LCOM per pixel on the continuous batlow scale (Crameri's Scientific Colour Maps;
   cheap is dark blue), from percentile 5 to 95 of the priced pixels.
-- ``map_electricity_share.png``: the share of the LCOM that is electricity (electrolysis, DAC, heat pump and
-  synthesis plant), in decile classes.
+- ``map_electricity_share.png``: the share of the LCOM that is electricity (electrolysis, DAC, heat pump,
+  synthesis plant and air cooling), in decile classes.
 - ``histogram_lcom_pixels.png``: histogram of the LCOM over the priced pixels, with the median and the P10.
 - ``countries_lcom_median_p10_p90.png``: median and P10 to P90 over all priced pixels of each country.
 - ``countries_cost_items_cheapest5pct.png`` and ``tables/countries_cost_items_cheapest5pct.csv``: the LCOM of
   the cheapest 5 % of each country's pixels (``--share``), split into cost items: the electricity of all stages
-  from solar, wind and battery, and the electrolyser, DAC, heat pump and synthesis plant. Each bar is the mean
+  from solar, wind and battery, and the electrolyser, DAC, heat pump, synthesis plant and air cooling. Each bar is the mean
   over these pixels, so the items add up to the mean LCOM. Whiskers show P10 to P90 of each electricity part.
   The CSV has every country. Only for result files with cost items (``lcom_item_*``).
 
@@ -74,8 +74,8 @@ MAP_PERCENTILES = (5, 15, 30, 50, 70, 85, 95)
 # deficiency and in grey); cheap is dark blue. Its range is percentiles 5 to 95, like the end classes of map_lcom.
 CONTINUOUS = "batlow"
 CONTINUOUS_RANGE = (5, 95)
-# Categorical slots 1 to 7 of the reference palette, in their fixed order: the stack order of the breakdown.
-CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6"]
+# Categorical slots 1 to 8 of the reference palette, in their fixed order: the stack order of the breakdown.
+CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#ec4647"]
 # (result variable item, label); the three electricity parts first, then the plants along the chain.
 BREAKDOWN_ITEMS = (
     ("electricity_solar", "Electricity: solar"),
@@ -85,6 +85,7 @@ BREAKDOWN_ITEMS = (
     ("dac", "DAC plant"),
     ("heat_pump", "Heat pump"),
     ("synthesis", "Synthesis plant"),
+    ("air_cooling", "Air cooling"),
 )
 ELECTRICITY_ITEMS = ("electricity_solar", "electricity_wind", "electricity_battery")
 TOP_SHARE = 0.05
@@ -118,17 +119,21 @@ class Result:
 
 
 def electricity_share(ds: xr.Dataset) -> np.ndarray:
-    """Share of the LCOM that is electricity: in the hydrogen, in the CO2 and in the synthesis plant."""
+    """Share of the LCOM that is electricity: in the hydrogen, in the CO2, in the synthesis plant and in the air cooling."""
     names = (
         "lcom_usd_per_mwh", "lcom_hydrogen_usd_per_mwh", "lcom_co2_usd_per_mwh", "lcom_electricity_usd_per_mwh",
         "lcoh_usd_per_mwh", "lcoh_electricity_usd_per_mwh", "co2_cost_usd_per_t", "co2_electricity_usd_per_t",
     )
     layer = {name: ds[name].isel(year=0).values.astype(float) for name in names}
+    # Results priced before the air cooling was added do not have it.
+    cooling_name = "lcom_cooling_electricity_usd_per_mwh"
+    cooling = ds[cooling_name].isel(year=0).values.astype(float) if cooling_name in ds else 0.0
     with np.errstate(invalid="ignore", divide="ignore"):
         electricity = (
             layer["lcom_hydrogen_usd_per_mwh"] * layer["lcoh_electricity_usd_per_mwh"] / layer["lcoh_usd_per_mwh"]
             + layer["lcom_co2_usd_per_mwh"] * layer["co2_electricity_usd_per_t"] / layer["co2_cost_usd_per_t"]
             + layer["lcom_electricity_usd_per_mwh"]
+            + cooling
         )
         return electricity / layer["lcom_usd_per_mwh"]
 

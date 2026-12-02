@@ -30,7 +30,8 @@ ITEM_SHARES = {
     "electrolyser": 0.1,
     "dac": 0.08,
     "heat_pump": 0.03,
-    "synthesis": 0.04,
+    "synthesis": 0.03,
+    "air_cooling": 0.01,
 }
 
 

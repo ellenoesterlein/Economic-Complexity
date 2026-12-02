@@ -21,7 +21,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from lcom.paper_inputs import FLAG_DAC_PRODUCTIVITY_FIXED, FLAG_DAC_WEATHER_FIXED, FLAG_EUR_ANNUAL_RATE
+from lcom.paper_inputs import (
+    FLAG_COOLING_WEATHER_FIXED,
+    FLAG_DAC_PRODUCTIVITY_FIXED,
+    FLAG_DAC_WEATHER_FIXED,
+    FLAG_EUR_ANNUAL_RATE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -213,11 +218,21 @@ CHAIN_FLAGS: tuple[DataFlag, ...] = (
         "median is 0.65, which raises the DAC capital and O&M per tonne by a factor of 1.55 there.",
     ),
     DataFlag(
+        FLAG_COOLING_WEATHER_FIXED,
+        STATUS_SIMPLIFIED,
+        "Air cooling electricity, availability and CAPEX are one value for every pixel: the medians of the paper's "
+        "20,265 regions (0.042 kWh_el/kWh_th, 0.984) and the paper's CAPEX at 20 C design air temperature. The "
+        "cooler is sized for the annual mean availability; hours above 35 C, when air cooling cannot run, are not "
+        "covered. Where the mean temperature is above 25 C the medians are 0.067 kWh_el/kWh_th and 0.957; in hot "
+        "dry regions (relative humidity below 35 %) 0.151 and 0.759.",
+    ),
+    DataFlag(
         "heat-integration-not-modelled",
         STATUS_SIMPLIFIED,
         "All DAC heat comes from an air-source heat pump. Waste heat of electrolysis and synthesis (about "
-        "2.9 MWh/t_MeOH at 40 C) and purge gas heat (0.49 MWh/t_MeOH) are not used. Estimated effect: about "
-        "0.5 MWh_el/t_MeOH, 3 to 4 % of LCOM, which this chain overstates.",
+        "2.9 MWh/t_MeOH at 40 C) goes to air cooling, and purge gas heat (0.49 MWh/t_MeOH) is not used. "
+        "Estimated effect: about 0.5 MWh_el/t_MeOH, 3 to 4 % of LCOM, plus part of the air cooling cost, which "
+        "this chain overstates.",
     ),
     DataFlag(
         "firm-power-design",

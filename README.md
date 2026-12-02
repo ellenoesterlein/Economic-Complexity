@@ -97,8 +97,9 @@ refuses a workbook that differs from the one that priced the LCOE, and a solutio
 attributes. BOA's cost cache goes to `cache_costs/` next to the workbook.
 
 Cost items of the result, in USD per tonne of methanol (`lcom_item_<item>_usd_per_t`): `electrolyser`, `dac`,
-`heat_pump` and `synthesis` (capital charge and fixed O&M), and `electricity_electrolysis`, `electricity_dac`
-(with the heat pump) and `electricity_synthesis`. These seven add up to `lcom_usd_per_t`. `electricity_solar`,
+`heat_pump`, `synthesis` and `air_cooling` (capital charge and fixed O&M), and `electricity_electrolysis`,
+`electricity_dac` (with the heat pump), `electricity_synthesis` and `electricity_cooling`. These nine add up to
+`lcom_usd_per_t`. `electricity_solar`,
 `electricity_wind` and `electricity_battery` split the same electricity cost again, in the shares of the LCOE.
 
 ### Plots
@@ -115,10 +116,10 @@ projection (cartopy).
 |---|---|
 | `figures/map_lcom_classes.png` | LCOM per pixel in 8 classes, blue (cheaper than the median) to red; class limits at percentiles 5, 15, 30, 50, 70, 85 and 95 |
 | `figures/map_lcom_continuous.png` | LCOM per pixel on the continuous batlow scale (Crameri's Scientific Colour Maps), percentiles 5 to 95 |
-| `figures/map_electricity_share.png` | Share of the LCOM that is electricity (electrolysis, DAC, heat pump, synthesis) |
+| `figures/map_electricity_share.png` | Share of the LCOM that is electricity (electrolysis, DAC, heat pump, synthesis, air cooling) |
 | `figures/histogram_lcom_pixels.png` | Histogram of the LCOM over the priced pixels, with median and P10 |
 | `figures/countries_lcom_median_p10_p90.png` | Median and P10 to P90 over all priced pixels of each country |
-| `figures/countries_cost_items_cheapest5pct.png`, `tables/countries_cost_items_cheapest5pct.csv` | Mean cost items of the cheapest 5 % of each country's pixels (electricity from solar, wind and battery; electrolyser, DAC, heat pump, synthesis), with P10 to P90 of each electricity part; the CSV has every country |
+| `figures/countries_cost_items_cheapest5pct.png`, `tables/countries_cost_items_cheapest5pct.csv` | Mean cost items of the cheapest 5 % of each country's pixels (electricity from solar, wind and battery; electrolyser, DAC, heat pump, synthesis, air cooling), with P10 to P90 of each electricity part; the CSV has every country |
 
 The two country plots show the same groups: the 10 cheapest countries, the countries of interest and the 5 most
 expensive, ranked by the mean LCOM of the cheapest 5 % of each country's pixels. The cheapest and most expensive
@@ -167,6 +168,10 @@ LCOM = LCOH / eta_syn + e * elec_syn + co2_syn * CO2                            
   the 25-year horizon. The three parts add up to the LCOE; the run stops if they do not.
 - **DAC:** CAPEX is per (tCO2/a) of nameplate capacity, so the plant terms divide by the tonnes captured, `CF * p`.
   All DAC heat comes from an air-source heat pump.
+- **Air cooling:** removes all waste heat of electrolysis and synthesis, `q = 0.145 / (0.70 * 0.8237) + 0.2659`
+  = 0.517 kWh_th/kWh_MeOH (2.86 MWh/t_MeOH). The cooler capacity is `q / (8760 * CF * a)` with the availability
+  `a`; its electricity is `e * 0.042 * q`. The LCOH does not include the electrolyser's share; the LCOM holds all
+  air cooling.
 - **Units:** lower heating values 33.33 kWh/kg (hydrogen) and 5.528 kWh/kg (methanol).
 
 ### Inputs (Route B, 2050)
@@ -179,12 +184,14 @@ average). FOM is the paper's share of CAPEX.
 | PEM electrolysis | CAPEX | 553 EUR/kW_el | 598.6 USD/kW_el | Suppl. Table 2 (IEA 2019) |
 | | FOM | 2 % of CAPEX | 11.97 USD/kW_el/a | Suppl. Table 2 (IRENA 2018) |
 | | Efficiency | 70 % (LHV) | 0.70 | Suppl. Table 2 (IEA 2019) |
+| | Cooling demand | 145 kWh_th/MWh_el | 0.145 kWh_th/kWh_el | Methods, Process chain model |
 | | Lifetime | 20 a | 20 a | Suppl. Table 2 |
 | CO2 hydrogenation | CAPEX | 210 EUR/(t_MeOH/a) | 360.2 USD/kW_MeOH | Suppl. Table 2; Suppl. Fig. 2 (plants > 500 kt/a) |
 | | FOM | 3.5 % of CAPEX | 12.61 USD/kW_MeOH/a | Suppl. Table 2 |
 | | H2 demand | 3.2 mol/mol | 0.8237 kWh_MeOH/kWh_H2 | Methods, Process chain model |
 | | CO2 demand | 1.06 mol/mol | 0.26338 kg/kWh_MeOH | Methods |
 | | Electricity | 0.72 kWh/kg_MeOH | 0.13025 kWh/kWh_MeOH | Methods |
+| | Cooling demand | 1.47 kWh_th/kg_MeOH | 0.26593 kWh_th/kWh_MeOH | Methods |
 | | Lifetime | 20 a | 20 a | Suppl. Table 2 |
 | DAC | CAPEX | 316 EUR/(tCO2/a) | 342.0 USD/(tCO2/a) | Suppl. Table 2 (Wenzel et al. 2025) |
 | | FOM | 4 % of CAPEX | 13.68 USD/(tCO2/a)/a | Suppl. Table 2 |
@@ -196,14 +203,19 @@ average). FOM is the paper's share of CAPEX.
 | | FOM | 2 % of CAPEX | 14.40 USD/kW_th/a | Suppl. Table 2 |
 | | COP | `T_H/(T_H - T_C) * 0.5`, `T_H` = 100 C | 2.298 | figshare, median of 20,265 regions; Methods, Eq. 6 |
 | | Lifetime | 25 a | 25 a | Suppl. Table 2 |
+| Air cooling (waste heat at 40 C) | CAPEX | 200 EUR/kW_th | 216.5 USD/kW_th | Suppl. Table 2; Suppl. Methods (300 MW_th, 20 C design) |
+| | FOM | 2 % of CAPEX | 4.33 USD/kW_th/a | Suppl. Table 2 |
+| | Electricity (fans, pump) | 0.04225 kWh_el/kWh_th | 0.04225 kWh_el/kWh_th | figshare, median of 20,265 regions |
+| | Availability | 0.984 | 0.984 | figshare (`operationRateMax.airCooling40`), median of 20,265 regions |
+| | Lifetime | 25 a | 25 a | Suppl. Table 2 |
 
 Methanol CAPEX per (t/a) becomes CAPEX per kW_MeOH with `8760 h/a / 5527.8 kWh/t`. The figshare DAC values include
 the paper's scaling to future energy demand.
 
 ### Not modelled
 
-- Waste heat integration and the electric boiler of the paper; weather dependence of DAC energy, productivity and
-  heat pump COP.
+- Waste heat integration and the electric boiler of the paper; weather dependence of DAC energy, productivity,
+  heat pump COP and air cooling (electricity, availability, CAPEX); hours above 35 C, when air cooling cannot run.
 - Water supply, storage, compression, transport, taxes, stack replacement, degradation, minimum load, regional
   differences in process CAPEX.
 - The flexible, off-grid operation of the paper (a larger electrolyser with a hydrogen buffer): every plant runs
@@ -219,5 +231,5 @@ the paper's scaling to future energy demand.
 | LCOE, WACC (cost workbook) | Baseload Optimisation Atlas (BOA), [github.com/systemiqofficial/baseload-optimisation-atlas](https://github.com/systemiqofficial/baseload-optimisation-atlas) | Apache-2.0 |
 | Process data | Wenzel et al. (2026), main text and Supplementary Information | CC BY 4.0 |
 | Continuous colour scale (batlow) | Crameri, Scientific Colour Maps, doi 10.5281/zenodo.1243862, via the `colormaps` package | MIT |
-| DAC and heat pump medians | Wenzel et al. (2026), figshare doi 10.6084/m9.figshare.30664253 | CC BY 4.0 |
+| DAC, heat pump and air cooling medians | Wenzel et al. (2026), figshare doi 10.6084/m9.figshare.30664253 | CC BY 4.0 |
 | EUR/USD rate | ECB data portal, `EXR.A.USD.EUR.SP00.A` | ECB reuse policy |

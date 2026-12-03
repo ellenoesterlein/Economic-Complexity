@@ -177,12 +177,13 @@ LCOM = LCOH / eta_syn + e * elec_syn + co2_syn * CO2                            
 ### Inputs (Route B, 2050)
 
 The paper's values are January 2024 EUR; the chain converts them at **1.08238 USD/EUR** (ECB, 2024 annual
-average). FOM is the paper's share of CAPEX.
+average). FOM is a share of CAPEX. The electrolyser CAPEX and FOM are IEA values in 2024 USD, one value for every
+pixel.
 
 | Stage | Parameter | Paper value | Value in the chain | Source |
 |---|---|---|---|---|
-| PEM electrolysis | CAPEX | 553 EUR/kW_el | 598.6 USD/kW_el | Suppl. Table 2 (IEA 2019) |
-| | FOM | 2 % of CAPEX | 11.97 USD/kW_el/a | Suppl. Table 2 (IRENA 2018) |
+| PEM electrolysis | CAPEX | 553 EUR/kW_el (not used) | 920 USD/kW_el | IEA WEO 2025, Table B.5: midpoint of 390 (China) and 1,450 (rest of the world), Stated Policies 2050, installed incl. EPC |
+| | FOM | 2 % of CAPEX (not used) | 27.6 USD/kW_el/a (3 % of CAPEX) | IEA Global Hydrogen Review 2025, Assumptions annex |
 | | Efficiency | 70 % (LHV) | 0.70 | Suppl. Table 2 (IEA 2019) |
 | | Cooling demand | 145 kWh_th/MWh_el | 0.145 kWh_th/kWh_el | Methods, Process chain model |
 | | Lifetime | 20 a | 20 a | Suppl. Table 2 |
@@ -230,6 +231,7 @@ the paper's scaling to future energy demand.
 |---|---|---|
 | LCOE, WACC (cost workbook) | Baseload Optimisation Atlas (BOA), [github.com/systemiqofficial/baseload-optimisation-atlas](https://github.com/systemiqofficial/baseload-optimisation-atlas) | Apache-2.0 |
 | Process data | Wenzel et al. (2026), main text and Supplementary Information | CC BY 4.0 |
+| Electrolyser CAPEX and FOM | IEA, World Energy Outlook 2025 (Annex B, Table B.5); Global Hydrogen Review 2025 (Assumptions annex) | CC BY 4.0 |
 | Continuous colour scale (batlow) | Crameri, Scientific Colour Maps, doi 10.5281/zenodo.1243862, via the `colormaps` package | MIT |
 | DAC, heat pump and air cooling medians | Wenzel et al. (2026), figshare doi 10.6084/m9.figshare.30664253 | CC BY 4.0 |
 | EUR/USD rate | ECB data portal, `EXR.A.USD.EUR.SP00.A` | ECB reuse policy |

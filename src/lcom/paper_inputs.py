@@ -6,7 +6,10 @@ capture (DAC) with an air-source heat pump for the desorption heat. An air cooli
 waste heat of electrolysis and synthesis. All values are for 2050. Costs are January 2024 EUR (HICP
 adjusted) in the paper.
 
-``PAPER_VALUES`` holds every value as the paper or its data states it, with its source.
+The electrolyser CAPEX and FOM are not the paper's: they come from the IEA in 2024 USD (installed cost,
+including EPC), with one value for every pixel.
+
+``PAPER_VALUES`` holds every value as its source states it, with the source.
 ``chain_inputs()`` converts them to the units of the chain:
 
 - EUR to USD at the ECB 2024 annual average reference rate (``USD_PER_EUR``).
@@ -33,6 +36,8 @@ from lcom.constants import (
 
 PAPER = "Wenzel et al., Nat. Commun. 17, 8495 (2026), doi:10.1038/s41467-026-76865-x"
 FIGSHARE = "doi:10.6084/m9.figshare.30664253, mergedAveragedInputs_Year2018.csv"
+IEA_WEO = "IEA, World Energy Outlook 2025, Annex B, Table B.5 (CC BY 4.0)"
+IEA_GHR = "IEA, Global Hydrogen Review 2025, Assumptions annex, Production pathways (CC BY 4.0)"
 
 # ECB reference rate, annual average 2024.
 USD_PER_EUR = 1.08238046875
@@ -47,12 +52,14 @@ STATUS_TABLE = "paper-table"  # Supplementary Table 2
 STATUS_TEXT = "paper-text"  # main text, Methods
 STATUS_FIGSHARE = "figshare-median"  # median over the figshare regions
 STATUS_CHOICE = "model-choice"  # set by this chain, not by the paper
+STATUS_IEA = "iea-replaces-paper"  # an IEA value in place of the paper's
 
 # Data flags. lcom.flags describes them.
 FLAG_EUR_ANNUAL_RATE = "eur-usd-annual-rate"
 FLAG_DAC_WEATHER_FIXED = "dac-weather-fixed"
 FLAG_DAC_PRODUCTIVITY_FIXED = "dac-productivity-fixed"
 FLAG_COOLING_WEATHER_FIXED = "air-cooling-weather-fixed"
+FLAG_ELECTROLYSER_COST_IEA = "electrolyser-cost-iea"
 
 
 @dataclass(frozen=True)
@@ -95,11 +102,29 @@ class ChainInput:
 _TABLE2 = f"{PAPER}, Suppl. Table 2"
 _METHODS = f"{PAPER}, Methods, Process chain model"
 _EUR = (FLAG_EUR_ANNUAL_RATE,)
+_IEA = (FLAG_ELECTROLYSER_COST_IEA,)
 
 PAPER_VALUES: tuple[PaperValue, ...] = (
     # PEM electrolysis
-    PaperValue("electrolysis", "capex", 553.0, "EUR/kW_el", f"{_TABLE2}, ref. 41 (IEA 2019)", STATUS_TABLE, _EUR),
-    PaperValue("electrolysis", "fom_share", 0.02, "1/a", f"{_TABLE2}, ref. 42 (IRENA 2018)", STATUS_TABLE),
+    PaperValue(
+        "electrolysis",
+        "capex_low",
+        390.0,
+        "USD/kW_el",
+        f"{IEA_WEO}, hydrogen electrolysers, Stated Policies Scenario 2050, lower value (China)",
+        STATUS_IEA,
+        _IEA,
+    ),
+    PaperValue(
+        "electrolysis",
+        "capex_high",
+        1450.0,
+        "USD/kW_el",
+        f"{IEA_WEO}, hydrogen electrolysers, Stated Policies Scenario 2050, upper value (rest of the world)",
+        STATUS_IEA,
+        _IEA,
+    ),
+    PaperValue("electrolysis", "fom_share", 0.03, "1/a", f"{IEA_GHR}, water electrolysis, annual OPEX", STATUS_IEA, _IEA),
     PaperValue("electrolysis", "efficiency", 0.70, "kWh_H2/kWh_el", f"{_TABLE2}, ref. 41 (IEA 2019)", STATUS_TABLE),
     PaperValue("electrolysis", "lifetime", 20, "a", f"{_TABLE2}, ref. 42 (IRENA 2018)", STATUS_TABLE),
     PaperValue(
@@ -217,17 +242,20 @@ def _lifetime(stage: str) -> ChainInput:
     return ChainInput(stage, "lifetime", p.value, "a", "as stated", (p,))
 
 
-def _capex_and_fom(stage: str, capex_usd: float, unit: str, basis: str) -> tuple[ChainInput, ChainInput]:
-    capex, share = paper_value(stage, "capex"), paper_value(stage, "fom_share")
+def _capex_and_fom(
+    stage: str, capex_usd: float, unit: str, basis: str, capex_from: tuple[PaperValue, ...] | None = None
+) -> tuple[ChainInput, ChainInput]:
+    capex = capex_from or (paper_value(stage, "capex"),)
+    share = paper_value(stage, "fom_share")
     return (
-        ChainInput(stage, "capex", capex_usd, unit, basis, (capex,)),
+        ChainInput(stage, "capex", capex_usd, unit, basis, capex),
         ChainInput(
             stage,
             "fom",
             share.value * capex_usd,
             f"{unit}/a",
             f"fom_share {share.value} * capex",
-            (share, capex),
+            (share, *capex),
         ),
     )
 
@@ -237,11 +265,18 @@ def chain_inputs() -> dict[tuple[str, str], ChainInput]:
     rate = f"* {USD_PER_EUR} USD/EUR"
     inputs: list[ChainInput] = []
 
-    # Electrolysis: per kW_el.
+    # Electrolysis: per kW_el. CAPEX is the midpoint of the IEA's two values, already in 2024 USD.
     efficiency = paper_value("electrolysis", "efficiency")
     electrolysis_cooling = paper_value("electrolysis", "cooling_demand")
+    capex_low, capex_high = paper_value("electrolysis", "capex_low"), paper_value("electrolysis", "capex_high")
     inputs += [
-        *_capex_and_fom("electrolysis", _usd(paper_value("electrolysis", "capex")), "USD/kW_el", rate),
+        *_capex_and_fom(
+            "electrolysis",
+            (capex_low.value + capex_high.value) / 2,
+            "USD/kW_el",
+            "midpoint of capex_low and capex_high",
+            (capex_low, capex_high),
+        ),
         ChainInput("electrolysis", "efficiency", efficiency.value, "kWh_H2/kWh_el", "as stated", (efficiency,)),
         ChainInput(
             "electrolysis",

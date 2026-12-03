@@ -25,6 +25,7 @@ from lcom.paper_inputs import (
     FLAG_COOLING_WEATHER_FIXED,
     FLAG_DAC_PRODUCTIVITY_FIXED,
     FLAG_DAC_WEATHER_FIXED,
+    FLAG_ELECTROLYSER_COST_IEA,
     FLAG_EUR_ANNUAL_RATE,
 )
 
@@ -203,6 +204,17 @@ CHAIN_FLAGS: tuple[DataFlag, ...] = (
         STATUS_SIMPLIFIED,
         "Paper costs are January 2024 EUR (HICP adjusted); they are converted with one rate, the ECB 2024 "
         "annual average (1.08238 USD/EUR). BOA costs are 2024 USD.",
+    ),
+    DataFlag(
+        FLAG_ELECTROLYSER_COST_IEA,
+        STATUS_SIMPLIFIED,
+        "Electrolyser CAPEX is not the paper's 553 EUR/kW (IEA 2019): it is 920 USD/kW for every pixel, the "
+        "midpoint of the IEA World Energy Outlook 2025 values for 2050 (Stated Policies, 2024 USD, installed "
+        "cost including EPC): 390 (China) and 1,450 USD/kW (rest of the world). The IEA value is a weighted "
+        "average of electrolysis technologies, not PEM alone. FOM is 3 % of CAPEX (IEA Global Hydrogen Review "
+        "2025) in place of the paper's 2 %. The efficiency stays at the paper's 70 % (LHV); the IEA gives "
+        "63 to 64 % up to 2030. Stack replacement is not modelled: the IEA stack lifetime is 50,000 h, about "
+        "6 years at full load, against a plant lifetime of 20 years.",
     ),
     DataFlag(
         FLAG_DAC_WEATHER_FIXED,

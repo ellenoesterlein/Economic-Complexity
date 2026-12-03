@@ -191,6 +191,7 @@ def test_run_writes_result_register_and_provenance(lcoe_path, tmp_path):
             "wacc.country",
             "dac-weather-fixed",
             "air-cooling-weather-fixed",
+            "electrolyser-cost-iea",
             "heat-integration-not-modelled",
             "firm-power-design",
             "operation.full-load-only",

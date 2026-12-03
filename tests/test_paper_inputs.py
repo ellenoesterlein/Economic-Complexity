@@ -44,7 +44,6 @@ def test_chain_inputs_are_complete(inputs):
 
 def test_eur_values_convert_at_the_ecb_rate(inputs):
     assert pi.USD_PER_EUR == pytest.approx(1.08238046875)
-    assert inputs["electrolysis", "capex"].value == pytest.approx(553 * pi.USD_PER_EUR)
     assert inputs["dac", "capex"].value == pytest.approx(316 * pi.USD_PER_EUR)
     assert inputs["heat_pump", "capex"].value == pytest.approx(665 * pi.USD_PER_EUR)
     assert pi.FLAG_EUR_ANNUAL_RATE in inputs["dac", "capex"].flags
@@ -53,7 +52,7 @@ def test_eur_values_convert_at_the_ecb_rate(inputs):
 @pytest.mark.parametrize(
     ("stage", "share", "capex_eur"),
     [
-        ("electrolysis", 0.02, 553),
+        ("electrolysis", 0.03, None),
         ("methanol", 0.035, None),
         ("dac", 0.04, 316),
         ("heat_pump", 0.02, 665),
@@ -65,6 +64,15 @@ def test_fom_is_an_absolute_cost(inputs, stage, share, capex_eur):
     assert inputs[stage, "fom"].value == pytest.approx(share * capex)
     if capex_eur is not None:
         assert inputs[stage, "fom"].value == pytest.approx(share * capex_eur * pi.USD_PER_EUR)
+
+
+def test_electrolyser_cost_is_the_iea_midpoint_in_usd(inputs):
+    capex = inputs["electrolysis", "capex"]
+    assert capex.value == pytest.approx((390 + 1450) / 2)
+    assert inputs["electrolysis", "fom"].value == pytest.approx(0.03 * 920)
+    assert pi.FLAG_ELECTROLYSER_COST_IEA in capex.flags
+    assert pi.FLAG_EUR_ANNUAL_RATE not in capex.flags
+    assert {p.parameter for p in capex.paper} == {"capex_low", "capex_high"}
 
 
 def test_methanol_unit_conversions(inputs):

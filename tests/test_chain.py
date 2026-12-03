@@ -196,7 +196,7 @@ def test_route_b_per_tonne_in_paper_units():
     h2_mwh_per_t = 3.2 * 2.016 / 32.042 * KWH_PER_KG_H2_LHV  # MWh_H2 per t_MeOH
     co2_t_per_t = 1.06 * 44.009 / 32.042  # tCO2 per t_MeOH
 
-    electrolysis = e * h2_mwh_per_t / 0.7 + 553 * r * (crf(w, 20) + 0.02) * h2_mwh_per_t * 1000 / (0.7 * 8760 * cf)
+    electrolysis = e * h2_mwh_per_t / 0.7 + 920 * (crf(w, 20) + 0.03) * h2_mwh_per_t * 1000 / (0.7 * 8760 * cf)
     co2_per_t = (
         316 * r * (crf(w, 20) + 0.04) / cf
         + e / 1000 * (447.8 + 2090.8 / cop)

@@ -17,6 +17,7 @@ to ``DIR/<result stem>/figures`` and ``/tables``). The maps use the Equal Earth 
   the cheapest 5 % of each country's pixels (``--share``), split into cost items: the electricity of all stages
   from solar, wind and battery, and the electrolyser, DAC, heat pump, synthesis plant and air cooling. Each bar is the mean
   over these pixels, so the items add up to the mean LCOM. Whiskers show P10 to P90 of each electricity part.
+  A result without the split into solar, wind and battery (mean over weather years) has one electricity item.
   The CSV has every country. Only for result files with cost items (``lcom_item_*``).
 
 The two country plots show the same three groups: the cheapest 10 countries (``--cheapest``), the countries of
@@ -88,6 +89,12 @@ BREAKDOWN_ITEMS = (
     ("air_cooling", "Air cooling"),
 )
 ELECTRICITY_ITEMS = ("electricity_solar", "electricity_wind", "electricity_battery")
+# A result without the split by technology has one electricity item: the sum of the electricity of the stages.
+ELECTRICITY_TOTAL = ("electricity", "Electricity")
+ELECTRICITY_STAGES = ("electrolysis", "dac", "synthesis", "cooling")
+PLANT_ITEMS = BREAKDOWN_ITEMS[len(ELECTRICITY_ITEMS):]
+# Fixed colour per item; the one electricity item takes the colour of the first part.
+ITEM_COLORS = {**dict(zip((item for item, _ in BREAKDOWN_ITEMS), CATEGORICAL, strict=True)), "electricity": CATEGORICAL[0]}
 TOP_SHARE = 0.05
 CHEAPEST = 10
 MOST_EXPENSIVE = 5
@@ -161,22 +168,44 @@ def load(path: Path, currency: str = "EUR") -> Result:
 
 def load_items(path: Path, currency: str = "EUR") -> pd.DataFrame:
     """
-    One row per priced pixel: ``iso3``, ``lcom`` and one column per breakdown item, per tonne in ``currency``.
-    Raises ValueError for a result file without cost items.
+    One row per priced pixel: ``iso3``, ``lcom`` and one column per breakdown item, per tonne in ``currency``:
+    the items of ``BREAKDOWN_ITEMS``, or one ``electricity`` item and the plants for a result without the split
+    by technology. Raises ValueError for a result file without cost items.
     """
     rate = 1 / USD_PER_EUR if currency == "EUR" else 1.0
+
+    def name(item: str) -> str:
+        return f"lcom_item_{item}_usd_per_t"
+
     with xr.open_dataset(path) as ds:
-        names = [f"lcom_item_{item}_usd_per_t" for item, _ in BREAKDOWN_ITEMS]
-        missing = [name for name in names if name not in ds.variables]
+        plants = [name(item) for item, _ in PLANT_ITEMS]
+        split = [name(item) for item in ELECTRICITY_ITEMS]
+        stages = [name(f"electricity_{stage}") for stage in ELECTRICITY_STAGES]
+        has_split = all(n in ds.variables for n in split)
+        missing = [n for n in plants + (split if has_split else stages) if n not in ds.variables]
         if missing:
             raise ValueError(f"{path.name} has no cost items ({missing[0]}); price it again with lcom.cli.")
+
+        def layer(n: str) -> np.ndarray:
+            return ds[n].isel(year=0).values.astype(float) * rate
+
         legend = np.array([key.split(":")[0] for key in str(ds.attrs["cost_key_legend"]).split(",")])
         iso3 = legend[ds["cost_key_id"].values]
-        layers = {"lcom": ds["lcom_usd_per_t"].isel(year=0).values.astype(float) * rate}
-        for (item, _), name in zip(BREAKDOWN_ITEMS, names, strict=True):
-            layers[item] = ds[name].isel(year=0).values.astype(float) * rate
+        layers = {"lcom": layer("lcom_usd_per_t")}
+        if has_split:
+            layers.update({item: layer(name(item)) for item in ELECTRICITY_ITEMS})
+        else:
+            layers[ELECTRICITY_TOTAL[0]] = sum(layer(n) for n in stages)
+        layers.update({item: layer(name(item)) for item, _ in PLANT_ITEMS})
     priced = np.isfinite(layers["lcom"]) & (iso3 != "") & (iso3 != "UNKNOWN")
     return pd.DataFrame({"iso3": iso3[priced], **{name: layer[priced] for name, layer in layers.items()}})
+
+
+def breakdown_items(columns) -> tuple[tuple[str, str], ...]:
+    """(item, label) of the breakdown items among ``columns`` (item names, or ``<item>_mean`` columns)."""
+    names = {str(c).removesuffix("_mean") for c in columns}
+    electricity = BREAKDOWN_ITEMS[: len(ELECTRICITY_ITEMS)] if ELECTRICITY_ITEMS[0] in names else (ELECTRICITY_TOTAL,)
+    return electricity + PLANT_ITEMS
 
 
 def breakdown_stats(
@@ -195,7 +224,7 @@ def breakdown_stats(
             raise ValueError(f"No priced pixels for {iso3}.")
         top = pixels.nsmallest(int(np.ceil(share * len(pixels))), "lcom")
         row = {"iso3": iso3, "pixels": len(pixels), "n": len(top), "lcom_mean": top["lcom"].mean()}
-        for item, _ in BREAKDOWN_ITEMS:
+        for item, _ in breakdown_items(items.columns):
             row[f"{item}_mean"] = top[item].mean()
             row[f"{item}_p10"] = top[item].quantile(0.1)
             row[f"{item}_p90"] = top[item].quantile(0.9)
@@ -474,10 +503,11 @@ def plot_breakdown(groups: list[tuple[str, pd.DataFrame]], currency: str, subtit
     _style(ax)
     left = np.zeros(len(stats))
     # The three whiskers sit at different heights inside the bar, so that they do not overlap.
-    whisker_offset = dict(zip(ELECTRICITY_ITEMS, (-0.2, 0.0, 0.2), strict=True))
-    for (item, label), color in zip(BREAKDOWN_ITEMS, CATEGORICAL, strict=True):
+    whisker_offset = {**dict(zip(ELECTRICITY_ITEMS, (-0.2, 0.0, 0.2), strict=True)), ELECTRICITY_TOTAL[0]: 0.0}
+    for item, label in breakdown_items(stats.columns):
         mean = stats[f"{item}_mean"].to_numpy()
-        ax.barh(y, mean, left=left, height=0.66, color=color, edgecolor=SURFACE, linewidth=1.0, label=label)
+        ax.barh(y, mean, left=left, height=0.66, color=ITEM_COLORS[item], edgecolor=SURFACE, linewidth=1.0,
+                label=label)
         if item in whisker_offset:
             end = left + mean
             low = end - (mean - stats[f"{item}_p10"].to_numpy())
@@ -586,11 +616,13 @@ def plot_all(
             return paths
         stem = f"countries_cost_items_cheapest{share * 100:g}pct"
         tables.mkdir(parents=True, exist_ok=True)
+        has_split = breakdown_items(breakdown.columns)[0] != ELECTRICITY_TOTAL
         plot_breakdown(
             [(title, breakdown.loc[group.index]) for title, group in groups],
             currency,
             f"{result.run} · cheapest {share:.0%} of each country's pixels (used/priced in brackets) · bars: means\n"
-            "whiskers: P10 to P90 of each electricity part · "
+            + ("whiskers: P10 to P90 of each electricity part · " if has_split
+               else "electricity not split by technology; whiskers: its P10 to P90 · ")
             + ("selected countries" if countries else
                f"cheapest and most expensive of the countries with {MIN_PIXELS}+ pixels"),
             figures / f"{stem}.png",

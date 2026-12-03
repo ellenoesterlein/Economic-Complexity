@@ -100,6 +100,13 @@ def test_capacity_ceiling_flag_follows_the_lcoe_file(attrs, flagged, caplog):
     assert (LCOE_CEILING_NOT_APPLIED.key in caplog.text) is flagged
 
 
+@pytest.mark.parametrize(("year", "flagged"), [("2015,2020,2025", True), (2025, False), ("2025", False)])
+def test_weather_year_mean_flag_follows_the_lcoe_file(year, flagged):
+    keys = [f.key for f in lcoe_file_flags({"capacity_ceiling_applied": 1, "era5_weather_year": year})]
+
+    assert ("lcoe.weather-year-mean" in keys) is flagged
+
+
 def test_every_standing_and_chain_flag_is_logged(tmp_path, caplog):
     path = _write(tmp_path / "costs.xlsx", _capex_sheet(("irena region", "tech")))
 

@@ -159,10 +159,10 @@ def lcoe_path(run_dir):
     return _lcoe_file(run_dir, _sha(run_dir), SCHEMA_1)
 
 
-def _expected_lcom(lcoe: float, w: float, cf: float = COVERAGE) -> float:
-    """USD/MWh_MeOH; the plants pay for all the energy delivered (SERVED) and use the share cf."""
+def _expected_lcom(lcoe: float, w: float, cf: float = COVERAGE, served: float = SERVED) -> float:
+    """USD/MWh_MeOH; the plants pay for all the energy delivered (served) and use the share cf."""
     p = route_b_params()
-    e = lcoe * SERVED / cf
+    e = lcoe * served / cf
     hydrogen = lcoh(e, w, cf, p.electrolysis)
     cooling = air_cooling_cost(e, w, cf, p.electrolysis, p.methanol, p.air_cooling)
     return lcom(e, w, cf, hydrogen, co2_cost(e, w, cf, p.dac, p.heat_pump), p.methanol, cooling).total
@@ -346,7 +346,71 @@ def test_missing_solution_file_is_refused(lcoe_path, tmp_path):
     with pytest.raises(SolutionFileError, match="No BOA solution file"):
         run(lcoe_path, tmp_path / "out")
     other = _solution_file(tmp_path / "elsewhere", name="optimal_sol_x_GLOBAL_2050.nc")
-    assert run(lcoe_path, tmp_path / "out", solution_path=other).netcdf.exists()
+    assert run(lcoe_path, tmp_path / "out", solution_paths=[other]).netcdf.exists()
+
+
+# Mean over weather years 2015 and 2025: (LCOE scale, coverage, served) of each year's solution file.
+WEATHER_YEARS = {2015: (0.9, 0.89, 0.92), 2025: (1.1, 0.91, 0.95)}
+
+
+def _mean_lcoe_file(run_dir, years: dict = WEATHER_YEARS):
+    """A mean LCOE file as BOA's aggregation writes it (no run, no workbook hash) and one solution file per year."""
+    path = _lcoe_file(
+        run_dir, "", {**SCHEMA_1, "era5_weather_year": ",".join(str(y) for y in WEATHER_YEARS)},
+        name="optimal_lcoe_wymean2015-2025_01MWkm2_cov0p9_2045_2050.nc", drop=("run", "input_data_sha256"),
+    )
+    (run_dir / SOLUTION_NAME).unlink()
+    template = _solution_file(run_dir / "template")
+    with xr.open_dataset(template) as ds:
+        ds = ds.load()
+    finite = np.isfinite(ds["lcoe"])
+    for year, (scale, coverage, served) in years.items():
+        one = ds.assign(
+            lcoe=ds["lcoe"] * scale,
+            coverage=ds["coverage"].where(~finite, coverage),
+            served_fraction=ds["served_fraction"].where(~finite, served),
+        )
+        one.attrs["era5_weather_year"] = year
+        one.to_netcdf(run_dir / f"optimal_sol_wy{year}_01MWkm2_cov0p9_GLOBAL_2050.nc")
+    return path
+
+
+def test_mean_lcoe_uses_the_mean_coverage_and_served_fraction_without_a_split(run_dir, tmp_path):
+    result = run(_mean_lcoe_file(run_dir), tmp_path / "out")
+
+    coverage, served = 0.9, 0.935
+    assert result.netcdf.parent.parent.name == run_dir.name  # no run attribute: the folder of the LCOE file
+    with xr.open_dataset(result.netcdf) as out:
+        assert out.attrs["run"] == run_dir.name
+        assert out.attrs["solution_file"].count("optimal_sol_wy") == 2
+        assert "lcoe.weather-year-mean" in out.attrs["data_flags"]
+        assert out.attrs["electricity_split"].startswith("none")
+        assert _at(out, "coverage", 0, 1) == pytest.approx(coverage)
+        assert _at(out, "served_fraction", 0, 1) == pytest.approx(served)
+        assert _at(out, "lcom_usd_per_mwh", 0, 1) == pytest.approx(
+            _expected_lcom(60.0, 0.055, coverage, served), rel=1e-6
+        )
+        assert not any(name.startswith("lcoe_") and name != "lcoe" for name in out.data_vars)
+        assert not any(f"electricity_{tech}" in name for tech in SHARES for name in out.data_vars)
+    provenance = json.loads(result.provenance.read_text(encoding="utf-8"))
+    assert provenance["median_lcoe_usd_per_mwh"] == {}
+
+
+def test_mean_lcoe_needs_a_solution_file_for_each_weather_year(run_dir, tmp_path):
+    path = _mean_lcoe_file(run_dir)
+    (run_dir / "optimal_sol_wy2025_01MWkm2_cov0p9_GLOBAL_2050.nc").unlink()
+
+    with pytest.raises(SolutionFileError, match="expected 2"):
+        run(path, tmp_path / "out")
+    with pytest.raises(SolutionFileError, match="needs 2015, 2025"):
+        run(path, tmp_path / "out", solution_paths=[run_dir / "optimal_sol_wy2015_01MWkm2_cov0p9_GLOBAL_2050.nc"])
+
+
+def test_mean_lcoe_refuses_solution_files_with_another_mean(run_dir, tmp_path):
+    path = _mean_lcoe_file(run_dir, {2015: (0.9, 0.9, 0.93), 2025: (1.2, 0.9, 0.93)})
+
+    with pytest.raises(SolutionFileError, match="not the LCOE of the promoted file"):
+        run(path, tmp_path / "out")
 
 
 def test_lcoe_with_the_capacity_ceiling_carries_no_ceiling_flag(run_dir, tmp_path):

@@ -286,7 +286,15 @@ LCOE_CEILING_NOT_APPLIED = DataFlag(
     "in a BOA 1.8.0 file, which has no ceiling). Each LCOE is the unconstrained optimum. BOA states that the "
     "ceiling binds nearly everywhere once it is applied, so the LCOE and every cost of this chain are optimistic.",
 )
-LCOE_FILE_FLAGS: tuple[DataFlag, ...] = (LCOE_CEILING_NOT_APPLIED,)
+LCOE_WEATHER_YEAR_MEAN = DataFlag(
+    "lcoe.weather-year-mean",
+    STATUS_SIMPLIFIED,
+    "The LCOE is the pixel-wise mean of separate optima of several weather years, not the LCOE of one design "
+    "that meets the coverage target in every year. The coverage and the served fraction are the means of the "
+    "solution files of these years, so the electricity price uses the ratio of the means. The electricity is one "
+    "cost item: the mean has no split into solar, wind and battery.",
+)
+LCOE_FILE_FLAGS: tuple[DataFlag, ...] = (LCOE_CEILING_NOT_APPLIED, LCOE_WEATHER_YEAR_MEAN)
 
 ALL_FLAGS = COST_WORKBOOK_FLAGS + STANDING_FLAGS + CHAIN_FLAGS + LCOE_FILE_FLAGS + OPERATION_FLAGS
 
@@ -300,7 +308,10 @@ def operation_flags(operation: str, fixed_load_factor: bool) -> tuple[DataFlag, 
 
 def lcoe_file_flags(attrs: dict) -> tuple[DataFlag, ...]:
     """The flags that the attributes of an LCOE file set."""
-    return () if attrs.get("capacity_ceiling_applied") else (LCOE_CEILING_NOT_APPLIED,)
+    flags = () if attrs.get("capacity_ceiling_applied") else (LCOE_CEILING_NOT_APPLIED,)
+    if "," in str(attrs.get("era5_weather_year", "")):
+        flags += (LCOE_WEATHER_YEAR_MEAN,)
+    return flags
 
 
 @dataclass(frozen=True)

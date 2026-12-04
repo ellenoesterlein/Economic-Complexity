@@ -9,11 +9,15 @@ per unit of product, on a lower-heating-value (LHV) basis for hydrogen and metha
     CO2  = (capex_dac * CRF(w, n_dac) + fom_dac) / (CF * p)
            + e * (elec_dac + heat_dac / COP) / 1000
            + (capex_hp * CRF(w, n_hp) + fom_hp) * heat_dac / (8760 * CF)
+    COOL = e * elec_cool * q / 1000 + (capex_cool * CRF(w, n_cool) + fom_cool) * q / (8760 * CF * a)
     LCOM = LCOH / eta_syn + e * elec_syn + co2_syn * CO2
-           + (capex_syn * CRF(w, n_syn) + fom_syn) / (8760 * CF)
+           + (capex_syn * CRF(w, n_syn) + fom_syn) / (8760 * CF) + COOL
 
-with ``e`` the LCOE, ``w`` the regional WACC, ``CF`` the plant load factor and ``p`` the DAC
-relative productivity. ``fom`` is an absolute annual cost per unit of capacity.
+with ``e`` the LCOE, ``w`` the regional WACC, ``CF`` the plant load factor, ``p`` the DAC relative
+productivity and ``a`` the availability of the air cooling. ``q = cool_el / (eta_el * eta_syn) + cool_syn``
+is the waste heat of electrolysis and synthesis per kWh of methanol; the air cooling removes all of it.
+``fom`` is an absolute annual cost per unit of capacity. The LCOH does not include the air cooling of the
+electrolyser; the LCOM holds all air cooling.
 """
 
 from dataclasses import dataclass
@@ -32,6 +36,7 @@ class ElectrolysisParams:
     fom: float  # USD/kW_el/a
     efficiency: float  # kWh_H2 per kWh_el
     lifetime: int  # years
+    cooling_demand: float = 0.0  # kWh_th of waste heat per kWh_el
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,16 @@ class MethanolParams:
     efficiency: float  # kWh_MeOH per kWh_H2
     elec_demand: float  # kWh_el per kWh_MeOH
     co2_demand: float  # kgCO2 per kWh_MeOH
+    lifetime: int
+    cooling_demand: float = 0.0  # kWh_th of waste heat per kWh_MeOH
+
+
+@dataclass(frozen=True)
+class AirCoolingParams:
+    capex: float  # USD/kW_th
+    fom: float  # USD/kW_th/a
+    elec_demand: float  # kWh_el per kWh_th removed (fans and pump)
+    availability: float  # maximum operation relative to the installed capacity (weather-dependent)
     lifetime: int
 
 
@@ -91,8 +106,19 @@ class Co2Cost:
 
 
 @dataclass(frozen=True)
+class CoolingCost:
+    """USD per MWh of methanol (LHV) to remove the waste heat of electrolysis and synthesis with air cooling."""
+
+    total: Array
+    electricity: Array
+    capital: Array
+    fom: Array
+    heat: float  # kWh_th removed per kWh_MeOH
+
+
+@dataclass(frozen=True)
 class Lcom:
-    """USD per MWh of methanol (LHV), split by cost component."""
+    """USD per MWh of methanol (LHV), split by cost component. ``capital`` and ``fom`` are the synthesis plant's."""
 
     total: Array
     hydrogen: Array
@@ -100,6 +126,7 @@ class Lcom:
     co2: Array
     capital: Array
     fom: Array
+    cooling: Array = 0.0
 
     def usd_per_tonne(self) -> Array:
         return self.total * KWH_PER_KG_METHANOL_LHV
@@ -150,7 +177,38 @@ def co2_cost(lcoe: Array, wacc: Array, load_factor: Array, dac: DacParams, heat_
     )
 
 
-def lcom(lcoe: Array, wacc: Array, load_factor: Array, hydrogen: Lcoh, co2: Co2Cost, p: MethanolParams) -> Lcom:
+def air_cooling_cost(
+    lcoe: Array,
+    wacc: Array,
+    load_factor: Array,
+    electrolysis: ElectrolysisParams,
+    methanol: MethanolParams,
+    cooling: AirCoolingParams,
+) -> CoolingCost:
+    _check_load_factor(load_factor)
+    if not (np.isfinite(cooling.availability) and cooling.availability > 0):
+        raise ValueError("Air cooling availability must be positive.")
+    # kWh_th per kWh_MeOH: electrolyser heat per kWh_el times kWh_el per kWh_MeOH, plus synthesis heat.
+    heat = electrolysis.cooling_demand / (electrolysis.efficiency * methanol.efficiency) + methanol.cooling_demand
+    # kW_th of cooling capacity per (MWh_MeOH/a). The cooler runs as long as the plant, but can use only the
+    # share ``availability`` of its capacity.
+    cooler_kw = heat * KWH_PER_MWH / (HOURS_IN_YEAR * load_factor * cooling.availability)
+    electricity = lcoe * cooling.elec_demand * heat
+    capital = cooling.capex * crf(wacc, cooling.lifetime) * cooler_kw
+    fom = cooling.fom * cooler_kw
+    return CoolingCost(total=electricity + capital + fom, electricity=electricity, capital=capital, fom=fom, heat=heat)
+
+
+def lcom(
+    lcoe: Array,
+    wacc: Array,
+    load_factor: Array,
+    hydrogen: Lcoh,
+    co2: Co2Cost,
+    p: MethanolParams,
+    cooling: CoolingCost | None = None,
+) -> Lcom:
+    """The LCOM; without ``cooling`` it has no air cooling cost."""
     _check_load_factor(load_factor)
     methanol_kwh_per_kw = HOURS_IN_YEAR * load_factor  # kWh_MeOH per kW_MeOH per year
     hydrogen_cost = hydrogen.total / p.efficiency
@@ -159,13 +217,15 @@ def lcom(lcoe: Array, wacc: Array, load_factor: Array, hydrogen: Lcoh, co2: Co2C
     co2_part = co2.total * p.co2_demand
     capital = p.capex * crf(wacc, p.lifetime) / methanol_kwh_per_kw * KWH_PER_MWH
     fom = p.fom / methanol_kwh_per_kw * KWH_PER_MWH
+    cooling_part = cooling.total if cooling is not None else 0.0
     return Lcom(
-        total=hydrogen_cost + electricity + co2_part + capital + fom,
+        total=hydrogen_cost + electricity + co2_part + capital + fom + cooling_part,
         hydrogen=hydrogen_cost,
         electricity=electricity,
         co2=co2_part,
         capital=capital,
         fom=fom,
+        cooling=cooling_part,
     )
 
 
@@ -175,23 +235,30 @@ COST_ITEMS = (
     "dac",
     "heat_pump",
     "synthesis",
+    "air_cooling",
     "electricity_electrolysis",
     "electricity_dac",
     "electricity_synthesis",
+    "electricity_cooling",
 )
 
 
-def cost_items(hydrogen: Lcoh, co2: Co2Cost, methanol: Lcom, p: MethanolParams) -> dict[str, Array]:
+def cost_items(
+    hydrogen: Lcoh, co2: Co2Cost, methanol: Lcom, p: MethanolParams, cooling: CoolingCost | None = None
+) -> dict[str, Array]:
     """
     The LCOM split by plant and by the stage that uses the electricity, in USD/MWh_MeOH; the items add up
-    to ``methanol.total``. ``electricity_dac`` includes the electricity of the heat pump.
+    to ``methanol.total``. ``electricity_dac`` includes the electricity of the heat pump. Give the same
+    ``cooling`` as to ``lcom``; without it the air cooling items are 0.
     """
     return {
         "electrolyser": (hydrogen.capital + hydrogen.fom) / p.efficiency,
         "dac": (co2.capital_dac + co2.fom_dac) * p.co2_demand,
         "heat_pump": (co2.capital_heat_pump + co2.fom_heat_pump) * p.co2_demand,
         "synthesis": methanol.capital + methanol.fom,
+        "air_cooling": cooling.capital + cooling.fom if cooling is not None else 0.0 * methanol.total,
         "electricity_electrolysis": hydrogen.electricity / p.efficiency,
         "electricity_dac": co2.electricity * p.co2_demand,
         "electricity_synthesis": methanol.electricity,
+        "electricity_cooling": cooling.electricity if cooling is not None else 0.0 * methanol.total,
     }

@@ -4,10 +4,12 @@ import numpy as np
 import pytest
 
 from lcom.chain import (
+    AirCoolingParams,
     DacParams,
     ElectrolysisParams,
     HeatPumpParams,
     MethanolParams,
+    air_cooling_cost,
     co2_cost,
     cost_items,
     lcoh,
@@ -194,7 +196,7 @@ def test_route_b_per_tonne_in_paper_units():
     h2_mwh_per_t = 3.2 * 2.016 / 32.042 * KWH_PER_KG_H2_LHV  # MWh_H2 per t_MeOH
     co2_t_per_t = 1.06 * 44.009 / 32.042  # tCO2 per t_MeOH
 
-    electrolysis = e * h2_mwh_per_t / 0.7 + 553 * r * (crf(w, 20) + 0.02) * h2_mwh_per_t * 1000 / (0.7 * 8760 * cf)
+    electrolysis = e * h2_mwh_per_t / 0.7 + 920 * (crf(w, 20) + 0.03) * h2_mwh_per_t * 1000 / (0.7 * 8760 * cf)
     co2_per_t = (
         316 * r * (crf(w, 20) + 0.04) / cf
         + e / 1000 * (447.8 + 2090.8 / cop)
@@ -203,13 +205,23 @@ def test_route_b_per_tonne_in_paper_units():
     synthesis = 210 * r * (crf(w, 20) + 0.035) / cf + e * 0.72
     expected = electrolysis + co2_t_per_t * co2_per_t + synthesis
 
+    # Air cooling: PEM 145 kWh_th/MWh_el times MWh_el per t_MeOH, plus synthesis 1.47 MWh_th/t_MeOH.
+    heat_mwh_per_t = 0.145 * h2_mwh_per_t / 0.7 + 1.47
+    cooling = e * 0.042254 * heat_mwh_per_t + 200 * r * (crf(w, 25) + 0.02) * heat_mwh_per_t * 1000 / (
+        8760 * cf * 0.98408
+    )
+
     p = route_b_params()
     hydrogen = lcoh(e, w, cf, p.electrolysis)
     co2 = co2_cost(e, w, cf, p.dac, p.heat_pump)
     result = lcom(e, w, cf, hydrogen, co2, p.methanol)
+    cooled = lcom(
+        e, w, cf, hydrogen, co2, p.methanol, air_cooling_cost(e, w, cf, p.electrolysis, p.methanol, p.air_cooling)
+    )
 
     assert co2.total == pytest.approx(co2_per_t, rel=1e-12)
     assert result.usd_per_tonne() == pytest.approx(expected, rel=1e-12)
+    assert cooled.usd_per_tonne() == pytest.approx(expected + cooling, rel=1e-12)
 
 
 def test_cost_items_split_the_lcom_by_plant_and_by_stage():
@@ -229,3 +241,47 @@ def test_cost_items_split_the_lcom_by_plant_and_by_stage():
     np.testing.assert_allclose(
         items["heat_pump"], (1000.0 * crf(PARITY_W, 25) + 20.0) * heat_pump_kw * 0.25
     )
+
+
+COOLER = AirCoolingParams(capex=200.0, fom=4.0, elec_demand=0.05, availability=0.8, lifetime=25)
+
+
+def test_air_cooling_cost_by_hand():
+    e, w, cf = 50.0, 0.07, 0.85
+    electrolyser = replace(ELECTROLYSER, cooling_demand=0.15)
+    methanol = replace(METHANOL, cooling_demand=0.3)
+    heat = 0.15 / (0.7 * 0.8) + 0.3  # kWh_th per kWh_MeOH
+    cooler_kw = heat * 1000 / (8760 * cf * 0.8)  # kW_th per (MWh_MeOH/a)
+
+    result = air_cooling_cost(e, w, cf, electrolyser, methanol, COOLER)
+
+    assert result.heat == pytest.approx(heat)
+    assert result.electricity == pytest.approx(e * 0.05 * heat)
+    assert result.capital == pytest.approx(200.0 * crf(w, 25) * cooler_kw)
+    assert result.fom == pytest.approx(4.0 * cooler_kw)
+    assert result.total == pytest.approx(result.electricity + result.capital + result.fom)
+
+
+def test_air_cooling_adds_to_the_lcom_and_its_items():
+    electrolyser = replace(ELECTROLYSER, cooling_demand=0.15)
+    methanol = replace(METHANOL, cooling_demand=0.3)
+    hydrogen = lcoh(PARITY_E, PARITY_W, PARITY_CF, electrolyser)
+    co2 = co2_cost(PARITY_E, PARITY_W, PARITY_CF, DAC, HEAT_PUMP)
+    cooling = air_cooling_cost(PARITY_E, PARITY_W, PARITY_CF, electrolyser, methanol, COOLER)
+    without = lcom(PARITY_E, PARITY_W, PARITY_CF, hydrogen, co2, methanol)
+    result = lcom(PARITY_E, PARITY_W, PARITY_CF, hydrogen, co2, methanol, cooling)
+
+    items = cost_items(hydrogen, co2, result, methanol, cooling)
+
+    np.testing.assert_allclose(result.total, without.total + cooling.total)
+    np.testing.assert_allclose(result.cooling, cooling.total)
+    np.testing.assert_allclose(sum(items.values()), result.total)
+    np.testing.assert_allclose(items["air_cooling"], cooling.capital + cooling.fom)
+    np.testing.assert_allclose(items["electricity_cooling"], cooling.electricity)
+    np.testing.assert_allclose(cost_items(hydrogen, co2, without, methanol)["air_cooling"], 0.0)
+
+
+@pytest.mark.parametrize("bad", [0.0, -0.5, float("nan")])
+def test_air_cooling_rejects_a_bad_availability(bad):
+    with pytest.raises(ValueError, match="availability"):
+        air_cooling_cost(50.0, 0.07, 0.85, ELECTROLYSER, METHANOL, replace(COOLER, availability=bad))

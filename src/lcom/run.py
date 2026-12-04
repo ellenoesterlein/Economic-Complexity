@@ -12,6 +12,11 @@ supplies the coverage, the served fraction and the solar, wind and battery cost 
 the plant operation (see ``lcom.electricity``) and split the electricity cost by technology. The result
 holds the LCOM split into cost items (``lcom_item_*_usd_per_t``) and both operation bounds.
 
+An LCOE file that is the mean over several weather years needs the solution file of each year. The run
+uses the mean coverage and served fraction and does not split the electricity by technology: the result
+has no ``lcoe_<tech>`` and ``lcom_item_electricity_<tech>_usd_per_t``. Its run folder is the
+folder of the LCOE file, as the mean file has no ``run`` attribute.
+
 The WACC is the one the LCOE was priced with. It comes from the BOA cost workbook of the run
 (``boa_cost_data.xlsx``), by default the copy next to the LCOE file. The LCOE file records the hash
 of the workbook it used (``input_data_sha256``); the run stops if the workbook has a different hash.
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -41,17 +47,20 @@ from boa.inputs.costs import process_global_baseload_simulation_costs
 from boa.model.single_point_run import costs_for_key
 
 from lcom import register
-from lcom.chain import co2_cost, cost_items, lcoh, lcom
+from lcom.chain import air_cooling_cost, co2_cost, cost_items, lcoh, lcom
 from lcom.constants import KWH_PER_KG_METHANOL_LHV
 from lcom.electricity import (
     FULL_LOAD,
     OPERATIONS,
     PART_LOAD,
     TECHS,
-    find_solution_file,
+    SolutionFileError,
+    find_solution_files,
     lcoe_split,
     operation_layers,
+    read_mean_solution,
     read_solution,
+    weather_years,
 )
 from lcom.flags import (
     CHAIN_FLAGS,
@@ -81,7 +90,14 @@ STATUS_OK = 1
 COST_WORKBOOK_NAME = "boa_cost_data.xlsx"
 REQUIRED_VARIABLES = ("lcoe", "cost_key_id", "status")
 REQUIRED_ATTRS = ("cost_key_legend", "coverage_fraction", "cost_set")
-ROUTE = "B: PEM electrolysis, direct CO2 hydrogenation, solid sorbent DAC with air-source heat pump"
+# Stages whose electricity is a cost item (lcom_item_electricity_<stage>_usd_per_t).
+ELECTRICITY_STAGES = ("electrolysis", "dac", "synthesis", "cooling")
+ELECTRICITY_SPLIT = "solar, wind and battery, from the BOA solution file"
+NO_ELECTRICITY_SPLIT = "none: the mean over weather years has no split into solar, wind and battery"
+ROUTE = (
+    "B: PEM electrolysis, direct CO2 hydrogenation, solid sorbent DAC with air-source heat pump, "
+    "air cooling of the waste heat"
+)
 
 # Attributes carried from the LCOE file; all describe the LCOE run, not this one.
 CARRIED_ATTRS = (
@@ -103,6 +119,11 @@ CARRIED_ATTRS = (
     "run_git_sha",
     "cost_key_legend",
     "status_legend",
+    # Mean over weather years
+    "aggregation",
+    "aggregation_note",
+    "source_runs",
+    "input_sets",
 )
 
 # name -> (unit, description). Every variable is float32 on (year, lat, lon).
@@ -125,6 +146,8 @@ OUTPUT_VARIABLES: dict[str, tuple[str, str]] = {
     "lcom_co2_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: CO2 feed"),
     "lcom_capital_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: synthesis-plant capital charge"),
     "lcom_fom_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: synthesis-plant fixed O&M"),
+    "lcom_cooling_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: air cooling of electrolysis and synthesis waste heat"),
+    "lcom_cooling_electricity_usd_per_mwh": ("USD/MWh_MeOH", "LCOM: air cooling electricity (fans and pump)"),
     "coverage": ("fraction", "BOA: share of the hours with the whole load met"),
     "served_fraction": ("fraction", "BOA: share of the baseload energy delivered"),
     "load_factor": ("fraction", "Share of the hours every plant runs at full load"),
@@ -134,13 +157,15 @@ OUTPUT_VARIABLES: dict[str, tuple[str, str]] = {
     "lcom_item_dac_usd_per_t": ("USD/t_MeOH", "LCOM item: DAC plant capital charge and fixed O&M"),
     "lcom_item_heat_pump_usd_per_t": ("USD/t_MeOH", "LCOM item: heat pump capital charge and fixed O&M"),
     "lcom_item_synthesis_usd_per_t": ("USD/t_MeOH", "LCOM item: synthesis plant capital charge and fixed O&M"),
+    "lcom_item_air_cooling_usd_per_t": ("USD/t_MeOH", "LCOM item: air cooling capital charge and fixed O&M"),
     "lcom_item_electricity_electrolysis_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the electrolyser"),
     "lcom_item_electricity_dac_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of DAC and heat pump"),
     "lcom_item_electricity_synthesis_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the synthesis plant"),
+    "lcom_item_electricity_cooling_usd_per_t": ("USD/t_MeOH", "LCOM item: electricity of the air cooling"),
     **{
         f"lcom_item_electricity_{tech}_usd_per_t": (
             "USD/t_MeOH",
-            f"LCOM electricity of all stages, {tech} part (a second split of the three electricity items)",
+            f"LCOM electricity of all stages, {tech} part (a second split of the four electricity items)",
         )
         for tech in TECHS
     },
@@ -211,12 +236,13 @@ def price(
     w = np.where(valid, wacc, 0.05)
     hydrogen = lcoh(e, w, load_factor, params.electrolysis)
     co2 = co2_cost(e, w, load_factor, params.dac, params.heat_pump)
-    methanol = lcom(e, w, load_factor, hydrogen, co2, params.methanol)
+    cooling = air_cooling_cost(e, w, load_factor, params.electrolysis, params.methanol, params.air_cooling)
+    methanol = lcom(e, w, load_factor, hydrogen, co2, params.methanol, cooling)
     items = {
         name: value * KWH_PER_KG_METHANOL_LHV
-        for name, value in cost_items(hydrogen, co2, methanol, params.methanol).items()
+        for name, value in cost_items(hydrogen, co2, methanol, params.methanol, cooling).items()
     }
-    electricity = sum(items[f"electricity_{stage}"] for stage in ("electrolysis", "dac", "synthesis"))
+    electricity = sum(items[f"electricity_{stage}"] for stage in ELECTRICITY_STAGES)
     if lcoe_parts is not None:
         safe_lcoe = np.where(valid, lcoe, 1.0)
         for tech in TECHS:
@@ -243,6 +269,8 @@ def price(
         "lcom_co2_usd_per_mwh": methanol.co2,
         "lcom_capital_usd_per_mwh": methanol.capital,
         "lcom_fom_usd_per_mwh": methanol.fom,
+        "lcom_cooling_usd_per_mwh": methanol.cooling,
+        "lcom_cooling_electricity_usd_per_mwh": cooling.electricity,
     }
     return {name: np.where(valid, layer, np.nan).astype(np.float32) for name, layer in layers.items()}
 
@@ -302,7 +330,7 @@ def run(
     cost_workbook: Path | None = None,
     load_factor: float | None = None,
     wacc: float | None = None,
-    solution_path: Path | None = None,
+    solution_paths: Sequence[Path] | None = None,
     operation: str = FULL_LOAD,
 ) -> RunResult:
     """
@@ -316,8 +344,8 @@ def run(
         load_factor: A fixed plant load factor in (0, 1] in place of ``operation``; it must not be more than
             the served fraction of any pixel.
         wacc: One cost of capital for every pixel instead of the regional WACC (e.g. the paper's 0.08).
-        solution_path: The BOA solution file of 2050; default: ``optimal_sol_*_GLOBAL_2050.nc`` next to
-            ``lcoe_path``.
+        solution_paths: The BOA solution file of 2050, one per weather year of the LCOE file; default: the
+            ``optimal_sol_*_GLOBAL_2050.nc`` files next to ``lcoe_path``.
         operation: ``full-load`` (default) or ``part-load``; see ``lcom.electricity``.
     """
     with xr.open_dataset(lcoe_path) as opened:
@@ -351,15 +379,24 @@ def run(
         )
     expected_sha = str(attrs.get("input_data_sha256", ""))
     workbook_sha = file_sha256(workbook)
-    if expected_sha and workbook_sha != expected_sha:
+    if not expected_sha:
+        logger.warning("%s records no input_data_sha256: the cost workbook is not checked.", lcoe_path.name)
+    elif workbook_sha != expected_sha:
         raise LcoeFileError(
             f"The cost workbook of '{cost_set}' (sha256 {workbook_sha[:12]}) is not the one {lcoe_path.name} was "
             f"built with ({expected_sha[:12]}); the regional WACC could differ from the LCOE's."
         )
 
-    solution = read_solution(
-        solution_path or find_solution_file(lcoe_path.parent, PRICED_YEAR), attrs, lcoe, lat, lon, PRICED_YEAR
+    years = weather_years(attrs)
+    paths_in = list(solution_paths) if solution_paths else find_solution_files(
+        lcoe_path.parent, PRICED_YEAR, max(len(years), 1)
     )
+    if len(years) > 1:
+        solution = read_mean_solution(paths_in, attrs, lcoe, lat, lon, PRICED_YEAR)
+    elif len(paths_in) == 1:
+        solution = read_solution(paths_in[0], attrs, lcoe, lat, lon, PRICED_YEAR)
+    else:
+        raise SolutionFileError(f"{lcoe_path.name} is for one weather year; give one solution file.")
 
     flag_results = check_cost_workbook_flags(workbook)
     file_flags = lcoe_file_flags(attrs) + operation_flags(operation, load_factor is not None)
@@ -385,7 +422,7 @@ def run(
         & np.isfinite(coverage)
         & (coverage > 0)
     )
-    lcoe_parts = lcoe_split(solution, opex_pct, LIFETIMES, valid)
+    lcoe_parts = lcoe_split(solution, opex_pct, LIFETIMES, valid) if solution.installation_cost is not None else None
 
     params = route_b_params()
     cf, price_factor = operation_layers(operation, coverage, served, valid, load_factor)
@@ -393,11 +430,14 @@ def run(
     layers.update(operation_bounds(lcoe, wacc_layer, valid, coverage, served, params))
     layers["coverage"] = np.where(valid, coverage, np.nan).astype(np.float32)
     layers["served_fraction"] = np.where(valid, served, np.nan).astype(np.float32)
-    layers.update({f"lcoe_{tech}": part.astype(np.float32) for tech, part in lcoe_parts.items()})
+    if lcoe_parts is not None:
+        layers.update({f"lcoe_{tech}": part.astype(np.float32) for tech, part in lcoe_parts.items()})
+    variables = {name: spec for name, spec in OUTPUT_VARIABLES.items() if name in layers}
     logger.info("Priced %d: %d pixels.", PRICED_YEAR, int(valid.sum()))
 
     stem = output_stem(lcoe_path, PRICED_YEAR, load_factor, wacc, operation)
-    run_dir = out_dir / str(attrs.get("run", "unknown_run")) / scenario_name(PRICED_YEAR, load_factor, wacc, operation)
+    run_name = str(attrs.get("run") or lcoe_path.parent.name)
+    run_dir = out_dir / run_name / scenario_name(PRICED_YEAR, load_factor, wacc, operation)
     run_dir.mkdir(parents=True, exist_ok=True)
     paths = RunResult(
         run_dir / f"{stem}.nc", run_dir / f"{stem}_assumptions_register.csv", run_dir / f"{stem}_provenance.json"
@@ -410,6 +450,8 @@ def run(
         load_factor_basis = "full load in the fully met hours: coverage per pixel; price LCOE * served / coverage"
     else:
         load_factor_basis = "part load in the partly met hours: served fraction per pixel; price LCOE"
+    if len(years) > 1:
+        load_factor_basis += f"; coverage and served fraction: mean over weather years {', '.join(years)}"
     median_names = (
         "load_factor",
         "coverage",
@@ -419,11 +461,12 @@ def run(
         "lcom_part_load_usd_per_t",
         *(f"lcoe_{tech}" for tech in TECHS),
     )
-    medians = {name: _median(layers[name], valid) for name in median_names}
+    medians = {name: _median(layers[name], valid) for name in median_names if name in layers}
     data_flags = ",".join(f.key for f in (*(r.flag for r in flag_results), *STANDING_FLAGS, *CHAIN_FLAGS, *file_flags))
     carried = {k: attrs[k] for k in CARRIED_ATTRS if k in attrs}
     out_attrs = {
         **carried,
+        "run": run_name,
         "capacity_ceiling_applied": attrs.get("capacity_ceiling_applied", "not recorded"),
         "title": "Levelised cost of methanol (Route B) from the BOA LCOE",
         "lcoe_file": lcoe_path.name,
@@ -435,7 +478,8 @@ def run(
         "usd_per_eur_source": f"ECB {ECB_SERIES}, 2024 annual average, accessed {ECB_ACCESSED}",
         "operation": "fixed load factor" if load_factor is not None else operation,
         "load_factor_basis": load_factor_basis,
-        "solution_file": solution.path.name,
+        "solution_file": solution.name,
+        "electricity_split": ELECTRICITY_SPLIT if lcoe_parts is not None else NO_ELECTRICITY_SPLIT,
         "wacc_basis": wacc_basis,
         "dac_productivity": params.dac.productivity,
         "data_flags": data_flags,
@@ -446,7 +490,7 @@ def run(
 
     data_vars = {
         name: (("year", "lat", "lon"), layers[name][np.newaxis], {"units": unit, "description": description})
-        for name, (unit, description) in OUTPUT_VARIABLES.items()
+        for name, (unit, description) in variables.items()
     }
     data_vars["cost_key_id"] = (
         ("lat", "lon"),
@@ -459,7 +503,7 @@ def run(
         coords={"year": np.array([PRICED_YEAR], dtype="int32"), "lat": lat, "lon": lon},
         attrs={k: _netcdf_attr(v) for k, v in out_attrs.items()},
     )
-    encoding = {name: {"zlib": True, "complevel": 4, "dtype": "float32"} for name in OUTPUT_VARIABLES}
+    encoding = {name: {"zlib": True, "complevel": 4, "dtype": "float32"} for name in variables}
     out.to_netcdf(paths.netcdf, encoding=encoding)
 
     priced_wacc = wacc_layer[valid]
@@ -488,7 +532,7 @@ def run(
             "year": "all",
             "value": medians["load_factor"],
             "unit": "fraction (median over priced pixels)",
-            "source": f"{load_factor_basis}; {solution.path.name}; ERA5 weather year "
+            "source": f"{load_factor_basis}; {solution.name}; ERA5 weather year "
             f"{attrs.get('era5_weather_year', '')}",
             "status": "boa-run" if load_factor is None else "override",
             "basis": f"share of hours every plant runs at full load; median coverage {medians['coverage']:.4f}, "
@@ -523,7 +567,8 @@ def run(
             "route": ROUTE,
             "process_data": PAPER,
             "usd_per_eur": {"value": USD_PER_EUR, "series": ECB_SERIES, "accessed": ECB_ACCESSED},
-            "solution_file": solution.path.name,
+            "solution_file": solution.name,
+            "electricity_split": out_attrs["electricity_split"],
             "operation": {
                 "mode": out_attrs["operation"],
                 "basis": load_factor_basis,
@@ -534,7 +579,7 @@ def run(
                     "part_load": medians["lcom_part_load_usd_per_t"],
                 },
             },
-            "median_lcoe_usd_per_mwh": {tech: medians[f"lcoe_{tech}"] for tech in TECHS},
+            "median_lcoe_usd_per_mwh": {tech: medians[f"lcoe_{tech}"] for tech in TECHS if f"lcoe_{tech}" in medians},
             "wacc": {"basis": wacc_basis, **wacc_summary},
             "data_flags": register.flag_records(flag_results, file_flags),
         },

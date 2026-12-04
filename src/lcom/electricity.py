@@ -23,6 +23,11 @@ delivers part of the load. The plants operate in one of two ways:
 
 A fixed load factor ``CF`` (an override) has the price ``LCOE * served / CF`` and must not be more than
 ``served``.
+
+An LCOE file that is the mean over several weather years (``era5_weather_year`` such as ``2015,2020,2025``) needs
+one solution file per weather year. ``read_mean_solution`` uses the pixel-wise mean of their coverage and served
+fraction and makes sure that the mean of their LCOE is the LCOE of the file. The mean has no split into solar,
+wind and battery.
 """
 
 from __future__ import annotations
@@ -60,27 +65,42 @@ class SolutionFileError(ValueError):
 
 @dataclass(frozen=True)
 class Solution:
-    """The layers of one BOA solution file, on the grid of the LCOE file."""
+    """
+    The layers of one BOA solution file, or the mean of one per weather year, on the grid of the LCOE file.
+    ``installation_cost`` is None for a mean: the mean has no split into solar, wind and battery.
+    """
 
-    path: Path
+    paths: tuple[Path, ...]
     lcoe: np.ndarray
     coverage: np.ndarray
     served_fraction: np.ndarray
     load_mw: np.ndarray
     cost_of_capital: np.ndarray
-    installation_cost: dict[str, np.ndarray]
+    installation_cost: dict[str, np.ndarray] | None
     horizon: int
 
+    @property
+    def name(self) -> str:
+        """The file names, separated by ';'."""
+        return ";".join(path.name for path in self.paths)
 
-def find_solution_file(folder: Path, year: int) -> Path:
+
+def weather_years(attrs: dict[str, Any]) -> list[str]:
+    """The ERA5 weather years of an LCOE file: one, or several for a mean over weather years."""
+    return [y.strip() for y in str(attrs.get("era5_weather_year", "")).split(",") if y.strip()]
+
+
+def find_solution_files(folder: Path, year: int, count: int = 1) -> list[Path]:
+    """The ``count`` solution files of ``year`` in ``folder`` (one per weather year of the LCOE file)."""
     found = sorted(folder.glob(SOLUTION_GLOB.format(year=year)))
-    if len(found) != 1:
+    if len(found) != count:
         what = "No" if not found else f"{len(found)}"
         raise SolutionFileError(
-            f"{what} BOA solution file {SOLUTION_GLOB.format(year=year)} in {folder}: copy the file from "
-            f"<BOA root>/runs/<run>/outputs/<weather>/<density>/<coverage>/nc/GLOBAL/, or give its path."
+            f"{what} BOA solution file {SOLUTION_GLOB.format(year=year)} in {folder}, expected {count} (one per "
+            "weather year): copy the files from <BOA root>/runs/<run>/outputs/<weather>/<density>/<coverage>/nc/"
+            "GLOBAL/, or give their paths."
         )
-    return found[0]
+    return found
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -90,13 +110,10 @@ def _same(a: Any, b: Any) -> bool:
         return str(a) == str(b)
 
 
-def read_solution(
-    path: Path, lcoe_attrs: dict[str, Any], lcoe: np.ndarray, lat: np.ndarray, lon: np.ndarray, year: int
-) -> Solution:
-    """
-    Read the solution file and make sure it belongs to the LCOE file: same run attributes, investment year,
-    grid and, where either has a value, the same LCOE.
-    """
+def _read_layers(
+    path: Path, lcoe_attrs: dict[str, Any], lat: np.ndarray, lon: np.ndarray, year: int, weather_year: str
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Attributes and layers of one solution file; raises if it does not belong to the LCOE run."""
     with xr.open_dataset(path) as ds:
         missing = [v for v in SOLUTION_VARIABLES if v not in ds.variables]
         if missing:
@@ -104,8 +121,9 @@ def read_solution(
         attrs = dict(ds.attrs)
         if int(attrs.get("investment_year", -1)) != year:
             raise SolutionFileError(f"{path.name} is for investment year {attrs.get('investment_year')}, not {year}.")
+        expected = {**lcoe_attrs, "era5_weather_year": weather_year}
         for name in SHARED_ATTRS:
-            if name in lcoe_attrs and not _same(attrs.get(name), lcoe_attrs[name]):
+            if name in lcoe_attrs and not _same(attrs.get(name), expected[name]):
                 raise SolutionFileError(
                     f"{path.name} has {name} {attrs.get(name)!r}; the LCOE file has {lcoe_attrs[name]!r}."
                 )
@@ -114,13 +132,28 @@ def read_solution(
         ):
             raise SolutionFileError(f"{path.name} is not on the grid of the LCOE file.")
         layer = {name: ds[name].values.astype(float) for name in SOLUTION_VARIABLES}
-    both = np.isfinite(layer["lcoe"]) & np.isfinite(lcoe)
-    if not np.array_equal(np.isfinite(layer["lcoe"]), np.isfinite(lcoe)) or not np.allclose(
-        layer["lcoe"][both], lcoe[both], rtol=1e-6
+    return attrs, layer
+
+
+def _check_lcoe(solution_lcoe: np.ndarray, lcoe: np.ndarray, what: str, year: int) -> None:
+    both = np.isfinite(solution_lcoe) & np.isfinite(lcoe)
+    if not np.array_equal(np.isfinite(solution_lcoe), np.isfinite(lcoe)) or not np.allclose(
+        solution_lcoe[both], lcoe[both], rtol=1e-6
     ):
-        raise SolutionFileError(f"The LCOE in {path.name} is not the LCOE of the promoted file for {year}.")
+        raise SolutionFileError(f"The LCOE {what} is not the LCOE of the promoted file for {year}.")
+
+
+def read_solution(
+    path: Path, lcoe_attrs: dict[str, Any], lcoe: np.ndarray, lat: np.ndarray, lon: np.ndarray, year: int
+) -> Solution:
+    """
+    Read the solution file and make sure it belongs to the LCOE file: same run attributes, investment year,
+    grid and, where either has a value, the same LCOE.
+    """
+    attrs, layer = _read_layers(path, lcoe_attrs, lat, lon, year, str(lcoe_attrs.get("era5_weather_year", "")))
+    _check_lcoe(layer["lcoe"], lcoe, f"in {path.name}", year)
     return Solution(
-        path=path,
+        paths=(path,),
         lcoe=layer["lcoe"],
         coverage=layer["coverage"],
         served_fraction=layer["served_fraction"],
@@ -131,6 +164,43 @@ def read_solution(
     )
 
 
+def read_mean_solution(
+    paths: list[Path], lcoe_attrs: dict[str, Any], lcoe: np.ndarray, lat: np.ndarray, lon: np.ndarray, year: int
+) -> Solution:
+    """
+    Read one solution file per weather year of a mean LCOE file and take the pixel-wise mean of the layers. Each
+    file must belong to the run (as in ``read_solution``) and the mean of their LCOE must be the LCOE of the file.
+    """
+    years = weather_years(lcoe_attrs)
+    by_year: dict[str, dict[str, np.ndarray]] = {}
+    for path in paths:
+        with xr.open_dataset(path) as ds:
+            weather_year = str(ds.attrs.get("era5_weather_year", ""))
+        if weather_year not in years or weather_year in by_year:
+            raise SolutionFileError(
+                f"{path.name} is for weather year {weather_year or 'unknown'}; the LCOE file needs one solution file "
+                f"for each of {', '.join(years)}."
+            )
+        _, by_year[weather_year] = _read_layers(path, lcoe_attrs, lat, lon, year, weather_year)
+    if sorted(by_year) != sorted(years):
+        raise SolutionFileError(
+            f"Solution files for weather years {', '.join(sorted(by_year))}; the LCOE file needs {', '.join(years)}."
+        )
+    # Plain mean: NaN unless every year has a value, as in the mean LCOE file.
+    mean = {name: np.mean([by_year[y][name] for y in years], axis=0) for name in SOLUTION_VARIABLES}
+    _check_lcoe(mean["lcoe"], lcoe, f"mean of {', '.join(p.name for p in paths)}", year)
+    return Solution(
+        paths=tuple(paths),
+        lcoe=mean["lcoe"],
+        coverage=mean["coverage"],
+        served_fraction=mean["served_fraction"],
+        load_mw=mean["load_mw"],
+        cost_of_capital=mean["cost_of_capital"],
+        installation_cost=None,
+        horizon=int(lcoe_attrs.get("investment_horizon_years", 0)),
+    )
+
+
 def lcoe_split(
     solution: Solution, opex_pct: dict[str, np.ndarray], lifetimes: dict[str, int], valid: np.ndarray
 ) -> dict[str, np.ndarray]:
@@ -138,6 +208,8 @@ def lcoe_split(
     The LCOE per technology in USD per MWh delivered; the parts add up to the LCOE. ``opex_pct`` is the fixed
     O&M share of CAPEX per technology and pixel, from the cost workbook of the run.
     """
+    if solution.installation_cost is None:
+        raise SolutionFileError(f"{solution.name} has no solar, wind and battery cost to split the LCOE.")
     short = [tech for tech in TECHS if lifetimes[tech] < solution.horizon]
     if short:
         raise SolutionFileError(
@@ -157,7 +229,7 @@ def lcoe_split(
     if valid.any() and not np.allclose(total[valid], solution.lcoe[valid], rtol=SPLIT_RTOL):
         worst = float(np.nanmax(np.abs(total[valid] / solution.lcoe[valid] - 1)))
         raise SolutionFileError(
-            f"Solar, wind and battery cost in {solution.path.name} do not add up to the LCOE (largest difference "
+            f"Solar, wind and battery cost in {solution.name} do not add up to the LCOE (largest difference "
             f"{worst:.2%}); the cost workbook may not be the one of the run."
         )
     return split

@@ -6,7 +6,7 @@ import pytest
 import xarray as xr
 from boa.inputs.costs import COST_CACHE_VERSION
 
-from lcom.chain import co2_cost, lcoh, lcom
+from lcom.chain import air_cooling_cost, co2_cost, lcoh, lcom
 from lcom.cli import main
 from lcom.electricity import SolutionFileError
 from lcom.flags import COST_WORKBOOK_FLAGS
@@ -159,12 +159,13 @@ def lcoe_path(run_dir):
     return _lcoe_file(run_dir, _sha(run_dir), SCHEMA_1)
 
 
-def _expected_lcom(lcoe: float, w: float, cf: float = COVERAGE) -> float:
-    """USD/MWh_MeOH; the plants pay for all the energy delivered (SERVED) and use the share cf."""
+def _expected_lcom(lcoe: float, w: float, cf: float = COVERAGE, served: float = SERVED) -> float:
+    """USD/MWh_MeOH; the plants pay for all the energy delivered (served) and use the share cf."""
     p = route_b_params()
-    e = lcoe * SERVED / cf
+    e = lcoe * served / cf
     hydrogen = lcoh(e, w, cf, p.electrolysis)
-    return lcom(e, w, cf, hydrogen, co2_cost(e, w, cf, p.dac, p.heat_pump), p.methanol).total
+    cooling = air_cooling_cost(e, w, cf, p.electrolysis, p.methanol, p.air_cooling)
+    return lcom(e, w, cf, hydrogen, co2_cost(e, w, cf, p.dac, p.heat_pump), p.methanol, cooling).total
 
 
 def _at(ds, name, lat, lon) -> float:
@@ -189,6 +190,8 @@ def test_run_writes_result_register_and_provenance(lcoe_path, tmp_path):
             "capex.china.provinces",
             "wacc.country",
             "dac-weather-fixed",
+            "air-cooling-weather-fixed",
+            "electrolyser-cost-iea",
             "heat-integration-not-modelled",
             "firm-power-design",
             "operation.full-load-only",
@@ -208,7 +211,7 @@ def test_each_pixel_uses_its_lcoe_and_wacc(lcoe_path, tmp_path):
         assert _at(out, "wacc", 0, 1) == pytest.approx(0.055)
         assert _at(out, "lcom_usd_per_mwh", 0, 1) == pytest.approx(_expected_lcom(60.0, 0.055), rel=1e-6)
         assert _at(out, "lcom_usd_per_mwh", 0, 2) == pytest.approx(_expected_lcom(90.0, 0.073), rel=1e-6)
-        parts = sum(out[f"lcom_{p}_usd_per_mwh"] for p in ("hydrogen", "electricity", "co2", "capital", "fom"))
+        parts = sum(out[f"lcom_{p}_usd_per_mwh"] for p in ("hydrogen", "electricity", "co2", "capital", "fom", "cooling"))
         np.testing.assert_allclose(out["lcom_usd_per_mwh"].values, parts.values, rtol=1e-5)
 
 
@@ -288,12 +291,14 @@ def test_cost_items_add_up_and_electricity_splits_like_the_lcoe(lcoe_path, tmp_p
     result = run(lcoe_path, tmp_path / "out")
 
     with xr.open_dataset(result.netcdf) as out:
-        items = ("electrolyser", "dac", "heat_pump", "synthesis") + tuple(
-            f"electricity_{stage}" for stage in ("electrolysis", "dac", "synthesis")
+        stages = ("electrolysis", "dac", "synthesis", "cooling")
+        items = ("electrolyser", "dac", "heat_pump", "synthesis", "air_cooling") + tuple(
+            f"electricity_{stage}" for stage in stages
         )
         total = sum(out[f"lcom_item_{item}_usd_per_t"] for item in items)
         np.testing.assert_allclose(total.values, out["lcom_usd_per_t"].values, rtol=1e-5)
-        electricity = sum(out[f"lcom_item_electricity_{stage}_usd_per_t"] for stage in ("electrolysis", "dac", "synthesis"))
+        assert (out["lcom_item_air_cooling_usd_per_t"].fillna(1.0) > 0).all()
+        electricity = sum(out[f"lcom_item_electricity_{stage}_usd_per_t"] for stage in stages)
         for tech, share in SHARES.items():
             np.testing.assert_allclose(out[f"lcoe_{tech}"].values, share * out["lcoe"].values, rtol=1e-5)
             np.testing.assert_allclose(
@@ -341,7 +346,71 @@ def test_missing_solution_file_is_refused(lcoe_path, tmp_path):
     with pytest.raises(SolutionFileError, match="No BOA solution file"):
         run(lcoe_path, tmp_path / "out")
     other = _solution_file(tmp_path / "elsewhere", name="optimal_sol_x_GLOBAL_2050.nc")
-    assert run(lcoe_path, tmp_path / "out", solution_path=other).netcdf.exists()
+    assert run(lcoe_path, tmp_path / "out", solution_paths=[other]).netcdf.exists()
+
+
+# Mean over weather years 2015 and 2025: (LCOE scale, coverage, served) of each year's solution file.
+WEATHER_YEARS = {2015: (0.9, 0.89, 0.92), 2025: (1.1, 0.91, 0.95)}
+
+
+def _mean_lcoe_file(run_dir, years: dict = WEATHER_YEARS):
+    """A mean LCOE file as BOA's aggregation writes it (no run, no workbook hash) and one solution file per year."""
+    path = _lcoe_file(
+        run_dir, "", {**SCHEMA_1, "era5_weather_year": ",".join(str(y) for y in WEATHER_YEARS)},
+        name="optimal_lcoe_wymean2015-2025_01MWkm2_cov0p9_2045_2050.nc", drop=("run", "input_data_sha256"),
+    )
+    (run_dir / SOLUTION_NAME).unlink()
+    template = _solution_file(run_dir / "template")
+    with xr.open_dataset(template) as ds:
+        ds = ds.load()
+    finite = np.isfinite(ds["lcoe"])
+    for year, (scale, coverage, served) in years.items():
+        one = ds.assign(
+            lcoe=ds["lcoe"] * scale,
+            coverage=ds["coverage"].where(~finite, coverage),
+            served_fraction=ds["served_fraction"].where(~finite, served),
+        )
+        one.attrs["era5_weather_year"] = year
+        one.to_netcdf(run_dir / f"optimal_sol_wy{year}_01MWkm2_cov0p9_GLOBAL_2050.nc")
+    return path
+
+
+def test_mean_lcoe_uses_the_mean_coverage_and_served_fraction_without_a_split(run_dir, tmp_path):
+    result = run(_mean_lcoe_file(run_dir), tmp_path / "out")
+
+    coverage, served = 0.9, 0.935
+    assert result.netcdf.parent.parent.name == run_dir.name  # no run attribute: the folder of the LCOE file
+    with xr.open_dataset(result.netcdf) as out:
+        assert out.attrs["run"] == run_dir.name
+        assert out.attrs["solution_file"].count("optimal_sol_wy") == 2
+        assert "lcoe.weather-year-mean" in out.attrs["data_flags"]
+        assert out.attrs["electricity_split"].startswith("none")
+        assert _at(out, "coverage", 0, 1) == pytest.approx(coverage)
+        assert _at(out, "served_fraction", 0, 1) == pytest.approx(served)
+        assert _at(out, "lcom_usd_per_mwh", 0, 1) == pytest.approx(
+            _expected_lcom(60.0, 0.055, coverage, served), rel=1e-6
+        )
+        assert not any(name.startswith("lcoe_") and name != "lcoe" for name in out.data_vars)
+        assert not any(f"electricity_{tech}" in name for tech in SHARES for name in out.data_vars)
+    provenance = json.loads(result.provenance.read_text(encoding="utf-8"))
+    assert provenance["median_lcoe_usd_per_mwh"] == {}
+
+
+def test_mean_lcoe_needs_a_solution_file_for_each_weather_year(run_dir, tmp_path):
+    path = _mean_lcoe_file(run_dir)
+    (run_dir / "optimal_sol_wy2025_01MWkm2_cov0p9_GLOBAL_2050.nc").unlink()
+
+    with pytest.raises(SolutionFileError, match="expected 2"):
+        run(path, tmp_path / "out")
+    with pytest.raises(SolutionFileError, match="needs 2015, 2025"):
+        run(path, tmp_path / "out", solution_paths=[run_dir / "optimal_sol_wy2015_01MWkm2_cov0p9_GLOBAL_2050.nc"])
+
+
+def test_mean_lcoe_refuses_solution_files_with_another_mean(run_dir, tmp_path):
+    path = _mean_lcoe_file(run_dir, {2015: (0.9, 0.9, 0.93), 2025: (1.2, 0.9, 0.93)})
+
+    with pytest.raises(SolutionFileError, match="not the LCOE of the promoted file"):
+        run(path, tmp_path / "out")
 
 
 def test_lcoe_with_the_capacity_ceiling_carries_no_ceiling_flag(run_dir, tmp_path):
@@ -415,7 +484,7 @@ def test_register_has_a_source_for_every_row(lcoe_path, tmp_path):
     register = pd.read_csv(result.register)
     assert list(register.columns) == REGISTER_COLUMNS
     assert register["source"].notna().all() and (register["source"].str.strip() != "").all()
-    assert {"electrolysis", "methanol", "dac", "heat_pump", "currency", "boa"} == set(register["stage"])
+    assert {"electrolysis", "methanol", "dac", "heat_pump", "air_cooling", "currency", "boa"} == set(register["stage"])
 
 
 def test_cli_returns_zero_on_success_and_one_on_a_refused_file(run_dir, lcoe_path, tmp_path):

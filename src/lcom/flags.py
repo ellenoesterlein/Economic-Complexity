@@ -21,7 +21,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from lcom.paper_inputs import FLAG_DAC_PRODUCTIVITY_FIXED, FLAG_DAC_WEATHER_FIXED, FLAG_EUR_ANNUAL_RATE
+from lcom.paper_inputs import (
+    FLAG_COOLING_WEATHER_FIXED,
+    FLAG_DAC_PRODUCTIVITY_FIXED,
+    FLAG_DAC_WEATHER_FIXED,
+    FLAG_ELECTROLYSER_COST_IEA,
+    FLAG_EUR_ANNUAL_RATE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +206,17 @@ CHAIN_FLAGS: tuple[DataFlag, ...] = (
         "annual average (1.08238 USD/EUR). BOA costs are 2024 USD.",
     ),
     DataFlag(
+        FLAG_ELECTROLYSER_COST_IEA,
+        STATUS_SIMPLIFIED,
+        "Electrolyser CAPEX is not the paper's 553 EUR/kW (IEA 2019): it is 920 USD/kW for every pixel, the "
+        "midpoint of the IEA World Energy Outlook 2025 values for 2050 (Stated Policies, 2024 USD, installed "
+        "cost including EPC): 390 (China) and 1,450 USD/kW (rest of the world). The IEA value is a weighted "
+        "average of electrolysis technologies, not PEM alone. FOM is 3 % of CAPEX (IEA Global Hydrogen Review "
+        "2025) in place of the paper's 2 %. The efficiency stays at the paper's 70 % (LHV); the IEA gives "
+        "63 to 64 % up to 2030. Stack replacement is not modelled: the IEA stack lifetime is 50,000 h, about "
+        "6 years at full load, against a plant lifetime of 20 years.",
+    ),
+    DataFlag(
         FLAG_DAC_WEATHER_FIXED,
         STATUS_SIMPLIFIED,
         "DAC electricity and heat demand and the heat pump COP are one value for every pixel: the medians of "
@@ -213,11 +230,21 @@ CHAIN_FLAGS: tuple[DataFlag, ...] = (
         "median is 0.65, which raises the DAC capital and O&M per tonne by a factor of 1.55 there.",
     ),
     DataFlag(
+        FLAG_COOLING_WEATHER_FIXED,
+        STATUS_SIMPLIFIED,
+        "Air cooling electricity, availability and CAPEX are one value for every pixel: the medians of the paper's "
+        "20,265 regions (0.042 kWh_el/kWh_th, 0.984) and the paper's CAPEX at 20 C design air temperature. The "
+        "cooler is sized for the annual mean availability; hours above 35 C, when air cooling cannot run, are not "
+        "covered. Where the mean temperature is above 25 C the medians are 0.067 kWh_el/kWh_th and 0.957; in hot "
+        "dry regions (relative humidity below 35 %) 0.151 and 0.759.",
+    ),
+    DataFlag(
         "heat-integration-not-modelled",
         STATUS_SIMPLIFIED,
         "All DAC heat comes from an air-source heat pump. Waste heat of electrolysis and synthesis (about "
-        "2.9 MWh/t_MeOH at 40 C) and purge gas heat (0.49 MWh/t_MeOH) are not used. Estimated effect: about "
-        "0.5 MWh_el/t_MeOH, 3 to 4 % of LCOM, which this chain overstates.",
+        "2.9 MWh/t_MeOH at 40 C) goes to air cooling, and purge gas heat (0.49 MWh/t_MeOH) is not used. "
+        "Estimated effect: about 0.5 MWh_el/t_MeOH, 3 to 4 % of LCOM, plus part of the air cooling cost, which "
+        "this chain overstates.",
     ),
     DataFlag(
         "firm-power-design",
@@ -259,7 +286,15 @@ LCOE_CEILING_NOT_APPLIED = DataFlag(
     "in a BOA 1.8.0 file, which has no ceiling). Each LCOE is the unconstrained optimum. BOA states that the "
     "ceiling binds nearly everywhere once it is applied, so the LCOE and every cost of this chain are optimistic.",
 )
-LCOE_FILE_FLAGS: tuple[DataFlag, ...] = (LCOE_CEILING_NOT_APPLIED,)
+LCOE_WEATHER_YEAR_MEAN = DataFlag(
+    "lcoe.weather-year-mean",
+    STATUS_SIMPLIFIED,
+    "The LCOE is the pixel-wise mean of separate optima of several weather years, not the LCOE of one design "
+    "that meets the coverage target in every year. The coverage and the served fraction are the means of the "
+    "solution files of these years, so the electricity price uses the ratio of the means. The electricity is one "
+    "cost item: the mean has no split into solar, wind and battery.",
+)
+LCOE_FILE_FLAGS: tuple[DataFlag, ...] = (LCOE_CEILING_NOT_APPLIED, LCOE_WEATHER_YEAR_MEAN)
 
 ALL_FLAGS = COST_WORKBOOK_FLAGS + STANDING_FLAGS + CHAIN_FLAGS + LCOE_FILE_FLAGS + OPERATION_FLAGS
 
@@ -273,7 +308,10 @@ def operation_flags(operation: str, fixed_load_factor: bool) -> tuple[DataFlag, 
 
 def lcoe_file_flags(attrs: dict) -> tuple[DataFlag, ...]:
     """The flags that the attributes of an LCOE file set."""
-    return () if attrs.get("capacity_ceiling_applied") else (LCOE_CEILING_NOT_APPLIED,)
+    flags = () if attrs.get("capacity_ceiling_applied") else (LCOE_CEILING_NOT_APPLIED,)
+    if "," in str(attrs.get("era5_weather_year", "")):
+        flags += (LCOE_WEATHER_YEAR_MEAN,)
+    return flags
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,8 @@ Price Route B methanol (LCOM) from promoted BOA LCOE files.
 For every LCOE file it writes a result NetCDF, an assumptions register (CSV) and a provenance
 record (JSON) to ``<out-dir>/<run>/``. The LCOE year priced is 2050. The BOA cost workbook of the
 run (``boa_cost_data.xlsx``) and the BOA solution file of 2050 (``optimal_sol_*_GLOBAL_2050.nc``)
-must be next to the LCOE file, or be given with ``--cost-workbook`` and ``--solution-file``.
+must be next to the LCOE file, or be given with ``--cost-workbook`` and ``--solution-file``. An LCOE
+file that is the mean over several weather years needs the solution file of each of these years.
 
 Examples:
     python -m lcom.cli data/boa/<run>/optimal_lcoe_wy2025_01MWkm2_cov0p9_2025_2060.nc
@@ -38,8 +39,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--solution-file",
         type=Path,
+        nargs="+",
         default=None,
-        help="BOA solution file of 2050; default: optimal_sol_*_GLOBAL_2050.nc next to each LCOE file.",
+        help="BOA solution file of 2050, one per weather year of the LCOE file; default: the "
+        "optimal_sol_*_GLOBAL_2050.nc files next to each LCOE file.",
     )
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument(
@@ -72,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.cost_workbook,
                 args.load_factor,
                 args.wacc,
-                solution_path=args.solution_file,
+                solution_paths=args.solution_file,
                 operation=args.operation,
             )
     except (FileNotFoundError, LcoeFileError, ValueError) as e:

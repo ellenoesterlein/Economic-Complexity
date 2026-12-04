@@ -10,10 +10,11 @@ from lcom import paper_inputs as pi
 FIGSHARE_INPUTS = Path(__file__).parents[1] / "paper" / "figshare_30664253" / "mergedAveragedInputs_Year2018.csv"
 
 EXPECTED_PARAMETERS = {
-    "electrolysis": {"capex", "fom", "efficiency", "lifetime"},
-    "methanol": {"capex", "fom", "efficiency", "elec_demand", "co2_demand", "lifetime"},
+    "electrolysis": {"capex", "fom", "efficiency", "cooling_demand", "lifetime"},
+    "methanol": {"capex", "fom", "efficiency", "elec_demand", "co2_demand", "cooling_demand", "lifetime"},
     "dac": {"capex", "fom", "elec_demand", "heat_demand", "productivity", "lifetime"},
     "heat_pump": {"capex", "fom", "cop", "lifetime"},
+    "air_cooling": {"capex", "fom", "elec_demand", "availability", "lifetime"},
 }
 
 
@@ -43,7 +44,6 @@ def test_chain_inputs_are_complete(inputs):
 
 def test_eur_values_convert_at_the_ecb_rate(inputs):
     assert pi.USD_PER_EUR == pytest.approx(1.08238046875)
-    assert inputs["electrolysis", "capex"].value == pytest.approx(553 * pi.USD_PER_EUR)
     assert inputs["dac", "capex"].value == pytest.approx(316 * pi.USD_PER_EUR)
     assert inputs["heat_pump", "capex"].value == pytest.approx(665 * pi.USD_PER_EUR)
     assert pi.FLAG_EUR_ANNUAL_RATE in inputs["dac", "capex"].flags
@@ -51,13 +51,28 @@ def test_eur_values_convert_at_the_ecb_rate(inputs):
 
 @pytest.mark.parametrize(
     ("stage", "share", "capex_eur"),
-    [("electrolysis", 0.02, 553), ("methanol", 0.035, None), ("dac", 0.04, 316), ("heat_pump", 0.02, 665)],
+    [
+        ("electrolysis", 0.03, None),
+        ("methanol", 0.035, None),
+        ("dac", 0.04, 316),
+        ("heat_pump", 0.02, 665),
+        ("air_cooling", 0.02, 200),
+    ],
 )
 def test_fom_is_an_absolute_cost(inputs, stage, share, capex_eur):
     capex = inputs[stage, "capex"].value
     assert inputs[stage, "fom"].value == pytest.approx(share * capex)
     if capex_eur is not None:
         assert inputs[stage, "fom"].value == pytest.approx(share * capex_eur * pi.USD_PER_EUR)
+
+
+def test_electrolyser_cost_is_the_iea_midpoint_in_usd(inputs):
+    capex = inputs["electrolysis", "capex"]
+    assert capex.value == pytest.approx((390 + 1450) / 2)
+    assert inputs["electrolysis", "fom"].value == pytest.approx(0.03 * 920)
+    assert pi.FLAG_ELECTROLYSER_COST_IEA in capex.flags
+    assert pi.FLAG_EUR_ANNUAL_RATE not in capex.flags
+    assert {p.parameter for p in capex.paper} == {"capex_low", "capex_high"}
 
 
 def test_methanol_unit_conversions(inputs):
@@ -94,3 +109,19 @@ def test_figshare_medians_match_the_data():
         pi.paper_value("heat_pump", "elec_per_heat").value, abs=5e-6
     )
     assert median("operationRateMax.DAC") == pytest.approx(1.005, abs=5e-4)
+    assert -median("conversionFactor.airCooling40.electricity") == pytest.approx(
+        pi.paper_value("air_cooling", "elec_demand").value, abs=5e-7
+    )
+    assert median("operationRateMax.airCooling40") == pytest.approx(
+        pi.paper_value("air_cooling", "availability").value, abs=5e-6
+    )
+
+
+def test_cooling_values(inputs):
+    assert inputs["electrolysis", "cooling_demand"].value == pytest.approx(0.145)
+    assert inputs["methanol", "cooling_demand"].value == pytest.approx(1.47 / 5.5278, rel=1e-4)
+    assert inputs["air_cooling", "capex"].value == pytest.approx(200 * pi.USD_PER_EUR)
+    assert inputs["air_cooling", "elec_demand"].value == pytest.approx(0.042254)
+    assert inputs["air_cooling", "availability"].value == pytest.approx(0.98408)
+    assert inputs["air_cooling", "lifetime"].value == 25
+    assert pi.FLAG_COOLING_WEATHER_FIXED in inputs["air_cooling", "availability"].flags

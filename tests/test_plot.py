@@ -7,6 +7,7 @@ from lcom.paper_inputs import USD_PER_EUR
 from lcom.plot import (
     BREAKDOWN_ITEMS,
     border_segments,
+    breakdown_items,
     breakdown_stats,
     class_breaks,
     country_groups,
@@ -30,11 +31,22 @@ ITEM_SHARES = {
     "electrolyser": 0.1,
     "dac": 0.08,
     "heat_pump": 0.03,
-    "synthesis": 0.04,
+    "synthesis": 0.03,
+    "air_cooling": 0.01,
 }
 
 
-def _result(path, seed: int = 0, items: bool = True):
+# Electricity per stage for a result without the split by technology; with the plants they add up to 1.
+STAGE_SHARES = {
+    "electricity_electrolysis": 0.6,
+    "electricity_dac": 0.1,
+    "electricity_synthesis": 0.04,
+    "electricity_cooling": 0.01,
+    **{item: share for item, share in ITEM_SHARES.items() if not item.startswith("electricity_")},
+}
+
+
+def _result(path, seed: int = 0, items: bool = True, split: bool = True):
     rng = np.random.default_rng(seed)
     key_id = np.zeros((6, 8), dtype="int16")
     key_id[:, 1:4] = 1
@@ -56,7 +68,8 @@ def _result(path, seed: int = 0, items: bool = True):
         "co2_electricity_usd_per_t": np.full((6, 8), 100.0),
     }
     if items:
-        layers.update({f"lcom_item_{item}_usd_per_t": lcom_mwh * 5.528 * share for item, share in ITEM_SHARES.items()})
+        shares = ITEM_SHARES if split else STAGE_SHARES
+        layers.update({f"lcom_item_{item}_usd_per_t": lcom_mwh * 5.528 * share for item, share in shares.items()})
     ds = xr.Dataset(
         coords={"year": [2050], "lat": np.arange(6) * 0.25 + 10, "lon": np.arange(8) * 0.25},
         data_vars={
@@ -136,6 +149,19 @@ def test_breakdown_takes_the_cheapest_share_of_each_country(tmp_path):
         breakdown_stats(items, ["FRA"])
 
 
+def test_result_without_the_split_has_one_electricity_item(tmp_path):
+    items = load_items(_result(tmp_path / "lcom.nc", split=False), "USD")
+
+    stats = breakdown_stats(items, ["DEU"], share=0.2)
+
+    assert breakdown_items(items.columns)[0][0] == "electricity"
+    assert "electricity_solar" not in items.columns
+    np.testing.assert_allclose(items["electricity"], items["lcom"] * 0.75, rtol=1e-5)
+    assert sum(stats.loc["DEU", f"{item}_mean"] for item, _ in breakdown_items(stats.columns)) == pytest.approx(
+        stats.loc["DEU", "lcom_mean"], rel=1e-5
+    )
+
+
 def test_country_groups_cheapest_interest_and_most_expensive(capsys):
     stats = pd.DataFrame(  # not sorted
         {"pixels": [200, 5, 50, 30, 100], "lcom_mean": [1200.0, 300.0, 600.0, 900.0, 400.0]},
@@ -178,5 +204,8 @@ def test_cli_writes_the_plots_and_refuses_bad_breaks(tmp_path, capsys):
     assert "no cost-item plot" in capsys.readouterr().err
     assert (tmp_path / "figures" / "countries_lcom_median_p10_p90.png").exists()
     assert not (tmp_path / "figures" / "countries_cost_items_cheapest5pct.png").exists()
+    unsplit = _result(tmp_path / "lcom_mean.nc", split=False)
+    assert main([str(unsplit), "--out-dir", str(out), "--interest", "DEU"]) == 0
+    assert (out / "lcom_mean" / "figures" / "countries_cost_items_cheapest5pct.png").exists()
     assert main([str(path), "--out-dir", str(out), "--breaks", "900", "800"]) == 1
     assert "breaks must be" in capsys.readouterr().err
